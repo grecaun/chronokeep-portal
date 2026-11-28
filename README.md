@@ -101,6 +101,11 @@ script exists); if it can't run, the request fails and portal keeps running.
 ## Data and backups
 * Reads, readers, APIs and settings are kept in a SQLite database,
   `./chronokeep-portal.sqlite` by default (`PORTAL_DATABASE_PATH` to change it).
+* The database uses SQLite's auto vacuum, so deleting reads shrinks the file right away.
+  Deleting reads also deletes their upload records. On start, portal removes any upload
+  records whose read or API is gone. It runs a full VACUUM only to switch an older
+  database over to auto vacuum (once, which can take a while on a big database), or when
+  at least 10% of the file is unused.
 * Every time portal stops it writes `./portal_backup.json` with its settings, readers and
   APIs (not reads). If portal starts and the database doesn't exist, it restores from that
   file.

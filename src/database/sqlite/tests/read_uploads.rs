@@ -185,3 +185,105 @@ fn update_to_v7_counts_uploaded_reads_as_sent_to_enabled_apis() {
     }
     finalize_tests(path);
 }
+
+fn auto_vacuum(sq: &SQLite) -> i64 {
+    sq.conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).unwrap()
+}
+
+fn upload_records(sq: &SQLite) -> i64 {
+    sq.conn.query_row("SELECT COUNT(*) FROM read_uploads", [], |r| r.get(0)).unwrap()
+}
+
+/// A database made from scratch.
+fn fresh(path: &str) -> SQLite {
+    finalize_tests(path);
+    setup_tests(path)
+}
+
+#[test]
+fn deleting_reads_leaves_no_upload_records_behind() {
+    let path = "./test_read_uploads_delete_cleanup.sqlite";
+    {
+        let mut sq = fresh(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        let b = sq.save_api(&remote(0, "b", true)).unwrap();
+        sq.save_reads(&new_reads(6)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        sq.mark_reads_uploaded_to(b, &all[..3].to_vec()).unwrap();
+        assert_eq!(upload_records(&sq), 9);
+        // Reads 0..=2 are at 1_700_000_000 to 1_700_000_002.
+        assert_eq!(sq.delete_reads(1_700_000_000, 1_700_000_002).unwrap(), 3);
+        let orphans: i64 = sq.conn.query_row(
+            "SELECT COUNT(*) FROM read_uploads WHERE chip_id NOT IN (SELECT chip_id FROM chip_reads)", [], |r| r.get(0)).unwrap();
+        assert_eq!(orphans, 0);
+        assert_eq!(upload_records(&sq), 3, "only a's records for the reads left");
+        sq.delete_all_reads().unwrap();
+        assert_eq!(upload_records(&sq), 0);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn compact_removes_upload_records_for_missing_reads_and_apis() {
+    let path = "./test_compact_orphans.sqlite";
+    {
+        let mut sq = fresh(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(2)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        // Left behind by something outside portal's own deletes.
+        sq.conn.execute("INSERT INTO read_uploads (chip_id, api_id) VALUES (9999, ?1), (?2, 9999);", [a, all[0].id()]).unwrap();
+        let result = sq.compact().unwrap();
+        assert_eq!(result.removed_upload_records, 2);
+        assert_eq!(upload_records(&sq), 2);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn new_databases_use_auto_vacuum() {
+    let path = "./test_compact_new.sqlite";
+    {
+        let mut sq = fresh(path);
+        assert_eq!(auto_vacuum(&sq), 1, "FULL");
+        assert!(!sq.compact().unwrap().vacuumed, "nothing to do on a new database");
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn deleting_reads_shrinks_the_file_with_auto_vacuum() {
+    let path = "./test_compact_shrinks.sqlite";
+    {
+        let mut sq = fresh(path);
+        sq.save_reads(&new_reads(5000)).unwrap();
+        let full = sq.file_size().unwrap();
+        sq.delete_all_reads().unwrap();
+        assert!(sq.file_size().unwrap() < full / 4, "space was given back without a VACUUM");
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn compact_switches_an_old_database_to_auto_vacuum() {
+    let path = "./test_compact_switch.sqlite";
+    {
+        let mut sq = fresh(path);
+        // How databases made before auto vacuum are set up.
+        sq.conn.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+        sq.conn.execute_batch("VACUUM;").unwrap();
+        assert_eq!(auto_vacuum(&sq), 0);
+        sq.save_reads(&new_reads(5000)).unwrap();
+        sq.delete_reads(0, 1_700_004_000).unwrap();
+        let result = sq.compact().unwrap();
+        assert!(result.vacuumed);
+        assert!(result.size_after < result.size_before, "{result:?}");
+        assert_eq!(auto_vacuum(&sq), 1);
+        assert_eq!(sq.get_all_reads().unwrap().len(), 999, "reads kept");
+        // Once switched there's nothing left to reclaim.
+        assert!(!sq.compact().unwrap().vacuumed);
+    }
+    finalize_tests(path);
+}

@@ -59,6 +59,19 @@ pub struct SQLite {
     conn: rusqlite::Connection,
 }
 
+/// Run VACUUM at startup once at least this percent of the database is unused.
+const COMPACT_FREE_PERCENT: i64 = 10;
+
+/// What SQLite::compact did.
+#[derive(Debug)]
+pub struct CompactResult {
+    pub removed_upload_records: usize,
+    pub vacuumed: bool,
+    /// Database size in bytes before and after.
+    pub size_before: i64,
+    pub size_after: i64,
+}
+
 struct TempReader {
     id: i64,
     nickname: String,
@@ -125,6 +138,53 @@ impl SQLite {
             }
         }
         Ok(output)
+    }
+
+    /// Startup upkeep, run once the database is set up and before anything else uses
+    /// it. Removes upload records whose read or API is gone, switches the database
+    /// to auto vacuum if it isn't already (which needs a full VACUUM once), and
+    /// otherwise runs VACUUM only when at least COMPACT_FREE_PERCENT of the file is
+    /// unused, to spare the SD card a full rewrite on every start.
+    pub fn compact(&mut self) -> Result<CompactResult, DBError> {
+        let removed = self.conn.execute(
+            "DELETE FROM read_uploads
+                WHERE chip_id NOT IN (SELECT chip_id FROM chip_reads)
+                OR api_id NOT IN (SELECT api_id FROM results_api);",
+            []
+        ).map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        let before = self.file_size()?;
+        let auto_vacuum: i64 = self.conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        let free_pages: i64 = self.conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        let pages: i64 = self.conn.pragma_query_value(None, "page_count", |r| r.get(0))
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        // 1 is FULL.
+        let switch = auto_vacuum != 1;
+        let vacuum = switch || (pages > 0 && free_pages * 100 >= pages * COMPACT_FREE_PERCENT);
+        if switch {
+            self.conn.pragma_update(None, "auto_vacuum", "FULL")
+                .map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        }
+        if vacuum {
+            self.conn.execute_batch("VACUUM;")
+                .map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        }
+        Ok(CompactResult {
+            removed_upload_records: removed,
+            vacuumed: vacuum,
+            size_before: before,
+            size_after: self.file_size()?,
+        })
+    }
+
+    /// Size of the database in bytes.
+    fn file_size(&self) -> Result<i64, DBError> {
+        let pages: i64 = self.conn.pragma_query_value(None, "page_count", |r| r.get(0))
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        let page_size: i64 = self.conn.pragma_query_value(None, "page_size", |r| r.get(0))
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        Ok(pages * page_size)
     }
 
     pub fn already_exists() -> bool {
@@ -429,6 +489,12 @@ impl SQLite {
 impl super::Database for SQLite {
     // Setup
     fn setup(&mut self) -> Result<(), DBError> {
+        // Give space from deleted rows back to the file system as each change is
+        // saved. This only takes effect on a new, empty database; compact() switches
+        // an existing one over.
+        if let Err(e) = self.conn.pragma_update(None, "auto_vacuum", "FULL") {
+            return Err(DBError::ConnectionError(e.to_string()))
+        }
         // If our settings table doesn't exist we run into an error we
         // can't check for when we try to retrieve the database version value.
         match self.conn.execute(
@@ -805,32 +871,28 @@ impl super::Database for SQLite {
     }
 
     fn delete_reads(&mut self, start: i64, end: i64) -> Result<usize, DBError> {
-        if let Err(e) = self.conn.execute(
+        // One transaction, so a read and its upload records always go together.
+        let tx = self.conn.transaction().map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        tx.execute(
             "DELETE FROM read_uploads WHERE chip_id IN (SELECT chip_id FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2);",
             [start, end]
-        ) {
-            return Err(DBError::DataDeletionError(e.to_string()))
-        }
-        match self.conn.execute(
+        ).map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        let num = tx.execute(
             "DELETE FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2;",
             [start, end]
-        ) {
-            Ok(num) => return Ok(num),
-            Err(e) => return Err(DBError::DataDeletionError(e.to_string()))
-        }
+        ).map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        tx.commit().map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        Ok(num)
     }
 
     fn delete_all_reads(&mut self) -> Result<usize, DBError> {
-        if let Err(e) = self.conn.execute("DELETE FROM read_uploads;", []) {
-            return Err(DBError::DataDeletionError(e.to_string()))
-        }
-        match self.conn.execute(
-            "DELETE FROM chip_reads;",
-            []
-        ) {
-            Ok(num) => return Ok(num),
-            Err(e) => return Err(DBError::DataDeletionError(e.to_string()))
-        }
+        let tx = self.conn.transaction().map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        tx.execute("DELETE FROM read_uploads;", [])
+            .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        let num = tx.execute("DELETE FROM chip_reads;", [])
+            .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        tx.commit().map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        Ok(num)
     }
 
     fn get_not_uploaded_reads(&self) -> Result<Vec<read::Read>, DBError> {       

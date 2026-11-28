@@ -66,6 +66,20 @@ fn main() {
             panic!()
         }
     }
+    // Not being able to shrink the database (say, not enough free space for VACUUM's
+    // temporary copy) shouldn't stop portal from starting.
+    let compact_start = std::time::Instant::now();
+    match sqlite.compact() {
+        Ok(r) => {
+            if r.removed_upload_records > 0 {
+                println!("Removed {} upload records for reads or APIs that no longer exist.", r.removed_upload_records);
+            }
+            if r.vacuumed {
+                println!("Compacted database from {} KB to {} KB in {:.1}s.", r.size_before / 1024, r.size_after / 1024, compact_start.elapsed().as_secs_f32());
+            }
+        },
+        Err(e) => println!("Unable to compact database: {e}"),
+    }
     if restore {
         match backup::restore_backup() {
             Ok(val) => {
