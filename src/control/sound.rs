@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{collections::HashMap, sync::{Arc, Condvar, Mutex}, time::{Duration, Instant, SystemTime}};
+use std::{collections::HashMap, sync::{Arc, Condvar, Mutex}, time::{Duration, Instant}};
 
 use crate::{reader::zebra::TagData, sound_board};
 
@@ -30,6 +30,9 @@ pub struct Sounds {
 #[derive(Default)]
 struct Pending {
     beep: bool,
+    /// The chips (and when) the beep was asked for, so they can be forgotten
+    /// if no beep plays.
+    beep_chips: Vec<(u128, Instant)>,
     sounds: Vec<SoundType>,
 }
 
@@ -38,7 +41,7 @@ struct Pending {
 pub struct SoundNotifier {
     pending: Mutex<Pending>,
     wake: Condvar,
-    tag_list: Mutex<HashMap<u128, u64>>,
+    tag_list: Mutex<HashMap<u128, Instant>>,
 }
 
 pub enum SoundType {
@@ -62,22 +65,45 @@ impl SoundNotifier {
     }
 
     pub fn notify_tags(&self, tags: &Vec<TagData>, ignore: u16) {
-        let mut beep = false;
-        if let Ok(cur_dur) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-            let cur_time = cur_dur.as_secs(); // current time as unix timestamp
-            if let Ok(mut t_list) = self.tag_list.lock() {
-                for tag in tags {
-                    // Play a sound if we haven't seen the tag ever, or not within the beep interval.
-                    if !t_list.contains_key(&tag.tag()) || (t_list.get(&tag.tag()).unwrap() + (ignore as u64)) < cur_time {
-                        beep = true;
-                        // Update the time we've played a sound.
-                        t_list.insert(tag.tag(), cur_time);
-                    }
-                }
+        self.notify_tags_at(tags, ignore, Instant::now());
+    }
+
+    /// Beep times use the monotonic clock, so setting the system clock back
+    /// doesn't mute chips that were already seen.
+    fn notify_tags_at(&self, tags: &Vec<TagData>, ignore: u16, now: Instant) {
+        let mut chips = Vec::new();
+        let interval = Duration::from_secs(ignore as u64);
+        let mut t_list = self.tag_list.lock().unwrap_or_else(|e| e.into_inner());
+        for tag in tags {
+            // Play a sound if we haven't seen the tag ever, or not within the beep interval.
+            let quiet = t_list.get(&tag.tag()).is_some_and(|last| now.saturating_duration_since(*last) < interval);
+            if !quiet {
+                // Update the time we've played a sound.
+                t_list.insert(tag.tag(), now);
+                chips.push((tag.tag(), now));
             }
         }
-        if beep {
-            self.notify_one();
+        drop(t_list);
+        if !chips.is_empty() {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.beep = true;
+                pending.beep_chips.append(&mut chips);
+            }
+            self.wake.notify_all();
+        }
+    }
+
+    /// Forgets that these chips beeped, so the next sighting beeps. A chip seen
+    /// and marked again since is left alone.
+    fn forget(&self, chips: &[(u128, Instant)]) {
+        if chips.is_empty() {
+            return;
+        }
+        let mut t_list = self.tag_list.lock().unwrap_or_else(|e| e.into_inner());
+        for (chip, at) in chips {
+            if t_list.get(chip) == Some(at) {
+                t_list.remove(chip);
+            }
         }
     }
 
@@ -122,6 +148,9 @@ impl Sounds {
     pub fn run(&mut self) {
         let mut last_sound = Instant::now();
         let mut separation: u64 = sound_board::BEEP_SEPARATION + rand::random_range(0..sound_board::BEEP_SEP_RAND_MAX);
+        // Whether the last beep reached the speaker, so a missing speaker is
+        // logged once rather than on every chip.
+        let mut speaker_ok = true;
         loop {
             if let Ok(ka) = self.keepalive.try_lock() {
                 if *ka == false {
@@ -136,29 +165,63 @@ impl Sounds {
             // plays to the end, and readers need control to process tags.
             let (play_sound, volume, board) = match self.control.lock() {
                 Ok(control) => (control.play_sound, control.volume, control.sound_board.clone()),
-                Err(_) => continue,
+                Err(_) => {
+                    self.sound_notifier.forget(&pending.beep_chips);
+                    continue
+                },
             };
             if !play_sound {
+                // Chips seen while sound is off beep when next seen with it on.
+                self.sound_notifier.forget(&pending.beep_chips);
                 continue;
             }
-            // Beeps closer together than the separation are skipped.
-            if pending.beep && last_sound.elapsed() >= Duration::from_millis(separation) {
-                board.play_sound(volume);
-                last_sound = Instant::now();
-                separation = sound_board::BEEP_SEPARATION + rand::random_range(0..sound_board::BEEP_SEP_RAND_MAX);
-            }
-            for sound in pending.sounds {
-                match sound {
-                    SoundType::Volume => board.play_volume(volume),
-                    SoundType::Introduction => board.play_introduction(volume),
-                    SoundType::StartupFinished => board.play_startup_finished(volume),
-                    SoundType::StartupInProgress => board.play_startup_in_progress(volume),
-                    SoundType::CustomNotAvailable => board.play_custom_not_available(volume),
-                    SoundType::Connected => board.play_connected(volume),
-                    SoundType::Disconnected => board.play_disconnected(volume),
-                    SoundType::Malfunction => board.play_malfunction(volume),
+            let Pending { beep, beep_chips, sounds } = pending;
+            // A sound that panics is logged and skipped, so beeps keep working.
+            let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut beeped = true;
+                // Beeps closer together than the separation are skipped on purpose.
+                if beep && last_sound.elapsed() >= Duration::from_millis(separation) {
+                    beeped = board.play_sound(volume);
+                    last_sound = Instant::now();
+                    separation = sound_board::BEEP_SEPARATION + rand::random_range(0..sound_board::BEEP_SEP_RAND_MAX);
                 }
+                play_all(&board, volume, sounds);
+                beeped
+            }));
+            let beeped = match played {
+                Ok(beeped) => beeped,
+                Err(_) => {
+                    println!("A sound failed to play.");
+                    false
+                }
+            };
+            if beep && !beeped {
+                // Nothing was heard, so these chips beep when next seen.
+                self.sound_notifier.forget(&beep_chips);
+                if speaker_ok {
+                    println!("Unable to beep: the speaker couldn't be opened.");
+                }
+            } else if beep && !speaker_ok {
+                println!("Beeping again: the speaker is working.");
             }
+            if beep {
+                speaker_ok = beeped;
+            }
+        }
+    }
+}
+
+fn play_all(board: &sound_board::SoundBoard, volume: f32, sounds: Vec<SoundType>) {
+    for sound in sounds {
+        match sound {
+            SoundType::Volume => board.play_volume(volume),
+            SoundType::Introduction => board.play_introduction(volume),
+            SoundType::StartupFinished => board.play_startup_finished(volume),
+            SoundType::StartupInProgress => board.play_startup_in_progress(volume),
+            SoundType::CustomNotAvailable => board.play_custom_not_available(volume),
+            SoundType::Connected => board.play_connected(volume),
+            SoundType::Disconnected => board.play_disconnected(volume),
+            SoundType::Malfunction => board.play_malfunction(volume),
         }
     }
 }

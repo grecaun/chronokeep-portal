@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{fs::File, io::{BufReader, Cursor}, ops::Deref, path::Path, sync::{Arc, Mutex}};
+use std::{fs::File, io::{BufReader, Cursor}, ops::Deref, path::Path, sync::{Arc, Mutex, MutexGuard}};
 
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,18 @@ pub const BEEP_SEP_RAND_MAX: u64 = 450; //450
 
 static SHUTDOWN_SOUND_PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Opens a custom voice file. A file removed since startup is logged and that
+/// sound is skipped, instead of panicking the thread that plays it.
+pub(crate) fn open_custom(path: &str) -> Option<BufReader<File>> {
+    match File::open(path) {
+        Ok(f) => Some(BufReader::new(f)),
+        Err(e) => {
+            println!("Unable to open custom sound {path}. {e}");
+            None
+        }
+    }
+}
+
 /// True the first time it's called, false after that.
 pub(crate) fn claim_shutdown_sound() -> bool {
     !SHUTDOWN_SOUND_PLAYED.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -121,6 +133,12 @@ impl SoundBoard {
         }
     }
 
+    /// The voice lock. A sound that panicked while holding it doesn't stop every
+    /// later sound, beeps included.
+    fn lock_voice(&self) -> Result<MutexGuard<'_, Voice>, ()> {
+        Ok(self.current_voice.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn custom_available(&self) -> bool {
         return self.custom_available;
     }
@@ -130,7 +148,7 @@ impl SoundBoard {
             println!("Custom voice is not available at this time.");
             return Err(())
         }
-        if let Ok(mut voice) = self.current_voice.lock() {
+        if let Ok(mut voice) = self.lock_voice() {
             *voice = new_voice;
         }
         Ok(())
@@ -138,7 +156,7 @@ impl SoundBoard {
 
     pub fn get_voice(&self) -> Voice {
         let mut output = Voice::Emily;
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             match voice.deref() {
                 Voice::Emily => output = Voice::Emily,
                 Voice::Michael => output = Voice::Michael,
@@ -149,7 +167,7 @@ impl SoundBoard {
     }
 
     pub fn play_started(&self, volume: f32) {
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -157,18 +175,24 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_START);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_START);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
-                        let slice = BufReader::new(File::open(CUSTOM_START).unwrap());
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        let slice = match open_custom(CUSTOM_START) { Some(s) => s, None => return };
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -177,7 +201,7 @@ impl SoundBoard {
     }
 
     pub fn play_startup_finished(&self, volume: f32) {
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -185,18 +209,24 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_STARTUP_FINISHED);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_STARTUP_FINISHED);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
-                        let slice = BufReader::new(File::open(CUSTOM_STARTUP_FINISHED).unwrap());
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        let slice = match open_custom(CUSTOM_STARTUP_FINISHED) { Some(s) => s, None => return };
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -210,7 +240,7 @@ impl SoundBoard {
         if !claim_shutdown_sound() {
             return;
         }
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -218,18 +248,24 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_SHUTDOWN);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_SHUTDOWN);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
-                        let slice = BufReader::new(File::open(CUSTOM_SHUTDOWN).unwrap());
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        let slice = match open_custom(CUSTOM_SHUTDOWN) { Some(s) => s, None => return };
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -238,7 +274,7 @@ impl SoundBoard {
     }
 
     pub fn play_introduction(&self, volume: f32) {
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -246,18 +282,24 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_INTRODUCTION);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_INTRODUCTION);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
-                        let slice = BufReader::new(File::open(CUSTOM_INTRODUCTION).unwrap());
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        let slice = match open_custom(CUSTOM_INTRODUCTION) { Some(s) => s, None => return };
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -266,7 +308,7 @@ impl SoundBoard {
     }
 
     pub fn play_custom_not_available(&self, volume: f32) {
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -274,13 +316,17 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_CUSTOM_NOT_AVAILABLE);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     _ => {
                         let slice = Cursor::new(EMILY_CUSTOM_NOT_AVAILABLE);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -289,7 +335,7 @@ impl SoundBoard {
     }
 
     pub fn play_startup_in_progress(&self, volume: f32) {
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -297,18 +343,24 @@ impl SoundBoard {
                 match voice.deref() {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_STARTUP_IN_PROGRESS);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_STARTUP_IN_PROGRESS);
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
-                        let slice = BufReader::new(File::open(CUSTOM_STARTUP_IN_PROGRESS).unwrap());
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        let slice = match open_custom(CUSTOM_STARTUP_IN_PROGRESS) { Some(s) => s, None => return };
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -318,7 +370,7 @@ impl SoundBoard {
 
     pub fn play_volume(&self, volume: f32) {
         let number: i32 = (volume * 10.0).trunc() as i32;
-        if let Ok(voice) = self.current_voice.lock() {
+        if let Ok(voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -339,8 +391,10 @@ impl SoundBoard {
                             10 => slice = Cursor::new(EMILY_VOLUME_10),
                             _ => return
                         }
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Michael => {
                         let slice: Cursor<&[u8]>;
@@ -357,26 +411,30 @@ impl SoundBoard {
                             10 => slice = Cursor::new(MICHAEL_VOLUME_10),
                             _ => return
                         }
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                     Voice::Custom => {
                         let slice: BufReader<File>;
                         match number {
-                            1 => slice = BufReader::new(File::open(CUSTOM_VOLUME_01).unwrap()),
-                            2 => slice = BufReader::new(File::open(CUSTOM_VOLUME_02).unwrap()),
-                            3 => slice = BufReader::new(File::open(CUSTOM_VOLUME_03).unwrap()),
-                            4 => slice = BufReader::new(File::open(CUSTOM_VOLUME_04).unwrap()),
-                            5 => slice = BufReader::new(File::open(CUSTOM_VOLUME_05).unwrap()),
-                            6 => slice = BufReader::new(File::open(CUSTOM_VOLUME_06).unwrap()),
-                            7 => slice = BufReader::new(File::open(CUSTOM_VOLUME_07).unwrap()),
-                            8 => slice = BufReader::new(File::open(CUSTOM_VOLUME_08).unwrap()),
-                            9 => slice = BufReader::new(File::open(CUSTOM_VOLUME_09).unwrap()),
-                            10 => slice = BufReader::new(File::open(CUSTOM_VOLUME_10).unwrap()),
+                            1 => slice = match open_custom(CUSTOM_VOLUME_01) { Some(s) => s, None => return },
+                            2 => slice = match open_custom(CUSTOM_VOLUME_02) { Some(s) => s, None => return },
+                            3 => slice = match open_custom(CUSTOM_VOLUME_03) { Some(s) => s, None => return },
+                            4 => slice = match open_custom(CUSTOM_VOLUME_04) { Some(s) => s, None => return },
+                            5 => slice = match open_custom(CUSTOM_VOLUME_05) { Some(s) => s, None => return },
+                            6 => slice = match open_custom(CUSTOM_VOLUME_06) { Some(s) => s, None => return },
+                            7 => slice = match open_custom(CUSTOM_VOLUME_07) { Some(s) => s, None => return },
+                            8 => slice = match open_custom(CUSTOM_VOLUME_08) { Some(s) => s, None => return },
+                            9 => slice = match open_custom(CUSTOM_VOLUME_09) { Some(s) => s, None => return },
+                            10 => slice = match open_custom(CUSTOM_VOLUME_10) { Some(s) => s, None => return },
                             _ => return
                         }
-                        let source = rodio::Decoder::new(slice).unwrap();
-                        player.append(source);
+                        match rodio::Decoder::new(slice) {
+                            Ok(source) => player.append(source),
+                            Err(e) => { println!("Unable to play a sound. {e}"); return }
+                        }
                     }
                 }
                 player.sleep_until_end();
@@ -384,8 +442,9 @@ impl SoundBoard {
         }
     }
 
-    pub fn play_sound(&self, volume: f32) {
-        if let Ok(_voice) = self.current_voice.lock() {
+    /// Plays a beep. False if the speaker couldn't be opened.
+    pub fn play_sound(&self, volume: f32) -> bool {
+        if let Ok(_voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -393,12 +452,14 @@ impl SoundBoard {
                 let source = rodio::source::SineWave::new(BEEP_FREQUENCY);
                 player.append(source);
                 std::thread::sleep(std::time::Duration::from_millis(BEEP_DURATION + rand::random_range(0..BEEP_RAND_MAX)));
+                return true;
             }
         }
+        false
     }
 
     pub fn play_connected(&self, volume: f32) {
-        if let Ok(_voice) = self.current_voice.lock() {
+        if let Ok(_voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -416,7 +477,7 @@ impl SoundBoard {
     }
 
     pub fn play_success(&self, volume: f32) {
-        if let Ok(_voice) = self.current_voice.lock() {
+        if let Ok(_voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -429,7 +490,7 @@ impl SoundBoard {
     }
 
     pub fn play_disconnected(&self, volume: f32) {
-        if let Ok(_voice) = self.current_voice.lock() {
+        if let Ok(_voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -452,7 +513,7 @@ impl SoundBoard {
     }
 
     pub fn play_malfunction(&self, volume: f32) {
-        if let Ok(_voice) = self.current_voice.lock() {
+        if let Ok(_voice) = self.lock_voice() {
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
