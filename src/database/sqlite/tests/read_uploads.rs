@@ -1,0 +1,187 @@
+/*
+Chronokeep Portal - RFID Tag Reading Software
+Copyright (C) 2026 James Sentinella
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+use super::*;
+
+fn remote(id: i64, name: &str, enabled: bool) -> api::Api {
+    api::Api::new(
+        id,
+        String::from(name),
+        String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF),
+        format!("{name}-key"),
+        format!("http://{name}.example/"),
+        enabled,
+        false,
+        String::from("pc"),
+    )
+}
+
+fn new_reads(n: usize) -> Vec<read::Read> {
+    (0..n).map(|i| read::Read::new(
+        0, format!("{}", 1000 + i), 1_700_000_000 + i as i64, 0, 1_700_000_000 + i as i64, 0, 1,
+        String::from("Finish"), String::from("-50"), read::READ_UPLOADED_FALSE,
+    )).collect()
+}
+
+fn ids(reads: &[read::Read]) -> Vec<i64> {
+    reads.iter().map(|r| r.id()).collect()
+}
+
+fn uploaded_ids(sq: &SQLite) -> Vec<i64> {
+    let mut out: Vec<i64> = sq.get_all_reads().unwrap().iter()
+        .filter(|r| r.uploaded() == read::READ_UPLOADED_TRUE)
+        .map(|r| r.id())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn reads_are_tracked_for_each_api() {
+    let path = "./test_read_uploads_per_api.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        let b = sq.save_api(&remote(0, "b", false)).unwrap();
+        sq.save_reads(&new_reads(10)).unwrap();
+        let all = sq.get_reads_not_uploaded_to(a, 100).unwrap();
+        assert_eq!(all.len(), 10);
+
+        // Send the first four to a.
+        let sent = all[..4].to_vec();
+        assert_eq!(sq.mark_reads_uploaded_to(a, &sent).unwrap(), 4);
+        // Marking again changes nothing.
+        assert_eq!(sq.mark_reads_uploaded_to(a, &sent).unwrap(), 0);
+        assert_eq!(ids(&sq.get_reads_not_uploaded_to(a, 100).unwrap()), ids(&all[4..]));
+        // b, turned off, still has every read waiting.
+        assert_eq!(sq.get_reads_not_uploaded_to(b, 100).unwrap().len(), 10);
+        // With b off, reads sent to a count as uploaded.
+        assert_eq!(uploaded_ids(&sq), ids(&sent));
+
+        // Turning b on means those reads still have somewhere to go.
+        sq.save_api(&remote(b, "b", true)).unwrap();
+        assert!(uploaded_ids(&sq).is_empty());
+        sq.mark_reads_uploaded_to(b, &all[..2].to_vec()).unwrap();
+        assert_eq!(uploaded_ids(&sq), ids(&all[..2]));
+
+        // Turning b off again counts everything sent to a.
+        sq.save_api(&remote(b, "b", false)).unwrap();
+        assert_eq!(uploaded_ids(&sq), ids(&sent));
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn not_uploaded_reads_are_limited_oldest_first() {
+    let path = "./test_read_uploads_limit.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(10)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        let first = sq.get_reads_not_uploaded_to(a, 3).unwrap();
+        assert_eq!(ids(&first), ids(&all[..3]));
+        sq.mark_reads_uploaded_to(a, &first).unwrap();
+        assert_eq!(ids(&sq.get_reads_not_uploaded_to(a, 3).unwrap()), ids(&all[3..6]));
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn removing_an_api_forgets_what_it_was_sent() {
+    let path = "./test_read_uploads_remove_api.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(5)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        assert_eq!(uploaded_ids(&sq).len(), 5);
+        sq.delete_api(&a).unwrap();
+        assert!(uploaded_ids(&sq).is_empty(), "nothing is uploaded with no APIs");
+        // Added again, it's a new API and gets everything.
+        let a2 = sq.save_api(&remote(0, "a", true)).unwrap();
+        assert_ne!(a, a2);
+        assert_eq!(sq.get_reads_not_uploaded_to(a2, 100).unwrap().len(), 5);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn replacing_an_api_by_name_forgets_what_it_was_sent() {
+    let path = "./test_read_uploads_replace_api.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(3)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        // Same nickname, so the old row is replaced.
+        let a2 = sq.save_api(&remote(0, "a", true)).unwrap();
+        assert_ne!(a, a2);
+        let count: i64 = sq.conn.query_row("SELECT COUNT(*) FROM read_uploads WHERE api_id = ?1", [a], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(sq.get_reads_not_uploaded_to(a2, 100).unwrap().len(), 3);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn deleting_reads_removes_their_upload_records() {
+    let path = "./test_read_uploads_delete_reads.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(4)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        // The first two reads are at 1_700_000_000 and 1_700_000_001.
+        sq.delete_reads(1_700_000_000, 1_700_000_001).unwrap();
+        let count: i64 = sq.conn.query_row("SELECT COUNT(*) FROM read_uploads", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        sq.reset_reads_upload().unwrap();
+        assert_eq!(sq.get_reads_not_uploaded_to(a, 100).unwrap().len(), 2);
+        sq.delete_all_reads().unwrap();
+        let count: i64 = sq.conn.query_row("SELECT COUNT(*) FROM read_uploads", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn update_to_v7_counts_uploaded_reads_as_sent_to_enabled_apis() {
+    let path = "./test_read_uploads_v7.sqlite";
+    {
+        let mut sq = setup_tests(path);
+        let on = sq.save_api(&remote(0, "on", true)).unwrap();
+        let off = sq.save_api(&remote(0, "off", false)).unwrap();
+        sq.save_reads(&new_reads(4)).unwrap();
+        // Put the database back to how version 6 left it: no read_uploads, and
+        // the first two reads marked uploaded.
+        sq.conn.execute("DROP TABLE read_uploads;", []).unwrap();
+        sq.conn.execute("UPDATE chip_reads SET uploaded = 1 WHERE seconds < 1700000002;", []).unwrap();
+        sq.update(6, super::super::DATABASE_VERSION).unwrap();
+
+        let all = sq.get_all_reads().unwrap();
+        assert_eq!(ids(&sq.get_reads_not_uploaded_to(on, 100).unwrap()), ids(&all[2..]));
+        assert_eq!(sq.get_reads_not_uploaded_to(off, 100).unwrap().len(), 4, "a turned off API gets everything");
+        let version = sq.get_setting(super::super::DATABASE_VERSION_SETTING).unwrap();
+        assert_eq!(version.value(), "7");
+    }
+    finalize_tests(path);
+}

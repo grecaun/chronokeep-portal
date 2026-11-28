@@ -1545,7 +1545,7 @@ fn handle_stream(
                                 failures.push(format!("{} ({} of {} reads sent)", api.nickname(), modified_reads.len(), to_upload.len()));
                             }
                             if let Ok(mut sq) = sqlite.lock() {
-                                match sq.update_reads_status(&modified_reads) {
+                                match sq.mark_reads_uploaded_to(api.id(), &modified_reads) {
                                     Ok(_) => {},
                                     Err(e) => {
                                         println!("Error updating uploaded reads: {e}");

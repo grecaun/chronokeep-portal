@@ -31,9 +31,29 @@ pub(crate) mod tests;
 const DATABASE_URI: &str = "./chronokeep-portal.sqlite";
 
 const DATABASE_VERSION_SETTING: &str = "PORTAL_DATABASE_VERSION";
-const DATABASE_VERSION: u16 = 6;
+const DATABASE_VERSION: u16 = 7;
 
 const DATABASE_PATH_ENV: &str = "PORTAL_DATABASE_PATH";
+
+/// Which Remote API each read has been sent to: one row per read and API.
+const READ_UPLOADS_TABLE: &str = "CREATE TABLE IF NOT EXISTS read_uploads (
+        chip_id INTEGER NOT NULL,
+        api_id INTEGER NOT NULL,
+        PRIMARY KEY (chip_id, api_id)
+    ) WITHOUT ROWID;";
+const READ_UPLOADS_INDEX: &str = "CREATE INDEX IF NOT EXISTS read_uploads_api ON read_uploads (api_id);";
+
+/// Sets chip_reads.uploaded to 1 for reads sent to at least one Remote API and to
+/// every Remote API that is turned on, and to 0 for the rest. Has no WHERE, so one
+/// can be added.
+const REFRESH_UPLOADED: &str = "UPDATE chip_reads SET uploaded = CASE
+        WHEN EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = chip_reads.chip_id)
+            AND NOT EXISTS (
+                SELECT 1 FROM results_api a WHERE a.enabled = 1 AND NOT EXISTS (
+                    SELECT 1 FROM read_uploads u WHERE u.chip_id = chip_reads.chip_id AND u.api_id = a.api_id
+                )
+            )
+        THEN 1 ELSE 0 END";
 
 pub struct SQLite {
     conn: rusqlite::Connection,
@@ -141,10 +161,56 @@ impl SQLite {
                     return Err(e)
                 }
             }
+            if old_version < 7 {
+                if let Err(e) = self.update_to_v7() {
+                    return Err(e)
+                }
+            }
         } else if new_version < old_version {
             return Err(DBError::DatabaseTooNew(String::from("database version is newer than our known version")))
         }
         return Ok(())
+    }
+
+    /// Adds read_uploads, which records each Remote API a read was sent to. Reads
+    /// already marked uploaded count as sent to every Remote API that is turned on;
+    /// any that are turned off get every read once turned back on.
+    fn update_to_v7(&mut self) -> Result<(), DBError> {
+        if let Ok(tx) = self.conn.transaction() {
+            let updates = [
+                READ_UPLOADS_TABLE,
+                READ_UPLOADS_INDEX,
+                "INSERT OR IGNORE INTO read_uploads (chip_id, api_id)
+                    SELECT r.chip_id, a.api_id FROM chip_reads r, results_api a
+                    WHERE r.uploaded = 1 AND a.enabled = 1;",
+            ];
+            for table in updates {
+                if let Err(e) = tx.execute(table, ()) {
+                    return Err(DBError::DataInsertionError(e.to_string()))
+                }
+            }
+            if let Err(e) = tx.execute(
+                "INSERT INTO settings (setting, value) VALUES (?1, ?2);",
+                (DATABASE_VERSION_SETTING, "7")
+            ) {
+                return Err(DBError::DataInsertionError(e.to_string()))
+            }
+            if let Err(e) = tx.commit() {
+                return Err(DBError::DataInsertionError(e.to_string()))
+            }
+            return Ok(())
+        }
+        Err(DBError::ConnectionError(String::from("unable to start transaction")))
+    }
+
+    /// For when the Remote APIs change: forgets what was sent to APIs that no longer
+    /// exist, then recomputes every read's uploaded flag.
+    fn forget_removed_apis(&mut self) -> Result<(), DBError> {
+        self.conn.execute("DELETE FROM read_uploads WHERE api_id NOT IN (SELECT api_id FROM results_api);", [])
+            .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        self.conn.execute(&format!("{REFRESH_UPLOADED};"), [])
+            .map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        Ok(())
     }
 
     fn update_to_v6(&mut self) -> Result<(), DBError> {
@@ -337,6 +403,8 @@ impl SQLite {
                     uploaded SMALLINT NOT NULL DEFAULT 0,
                     UNIQUE (chip, seconds, milliseconds) ON CONFLICT IGNORE
                 );",
+                READ_UPLOADS_TABLE,
+                READ_UPLOADS_INDEX,
             ];
             for table in database_tables {
                 if let Err(e) = tx.execute(table, ()) {
@@ -552,7 +620,13 @@ impl super::Database for SQLite {
                     WHERE api_id=?6",
                 (api.nickname(), api.kind(), api.token(), api.uri(), api.enabled(), api.id(), api.heartbeat(), api.device_name()))
             {
-                Ok(_) => return Ok(api.id()),
+                Ok(_) => {
+                    // Saving can replace another API with the same name, or the same
+                    // URI and token, and turning one on or off changes which reads
+                    // count as uploaded.
+                    self.forget_removed_apis()?;
+                    return Ok(api.id())
+                },
                 Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
             }
         }
@@ -568,7 +642,11 @@ impl super::Database for SQLite {
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7);",
             (api.nickname(), api.kind(), api.token(), api.uri(), api.enabled(), api.heartbeat(), api.device_name())
         ) {
-            Ok(_) => return Ok(self.conn.last_insert_rowid()),
+            Ok(_) => {
+                let id = self.conn.last_insert_rowid();
+                self.forget_removed_apis()?;
+                return Ok(id)
+            },
             Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
         }
     }
@@ -615,10 +693,12 @@ impl super::Database for SQLite {
     }
 
     fn delete_api(&mut self, id: &i64) -> Result<usize, DBError> {
-        match self.conn.execute("DELETE FROM results_api WHERE api_id=?1", [id]) {
-            Ok(num) => return Ok(num),
+        let num = match self.conn.execute("DELETE FROM results_api WHERE api_id=?1", [id]) {
+            Ok(num) => num,
             Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
-        }
+        };
+        self.forget_removed_apis()?;
+        Ok(num)
     }
 
     // Reads
@@ -725,6 +805,12 @@ impl super::Database for SQLite {
     }
 
     fn delete_reads(&mut self, start: i64, end: i64) -> Result<usize, DBError> {
+        if let Err(e) = self.conn.execute(
+            "DELETE FROM read_uploads WHERE chip_id IN (SELECT chip_id FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2);",
+            [start, end]
+        ) {
+            return Err(DBError::DataDeletionError(e.to_string()))
+        }
         match self.conn.execute(
             "DELETE FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2;",
             [start, end]
@@ -735,6 +821,9 @@ impl super::Database for SQLite {
     }
 
     fn delete_all_reads(&mut self) -> Result<usize, DBError> {
+        if let Err(e) = self.conn.execute("DELETE FROM read_uploads;", []) {
+            return Err(DBError::DataDeletionError(e.to_string()))
+        }
         match self.conn.execute(
             "DELETE FROM chip_reads;",
             []
@@ -781,6 +870,9 @@ impl super::Database for SQLite {
     }
 
     fn reset_reads_upload(&mut self) -> Result<usize, DBError> {
+        if let Err(e) = self.conn.execute("DELETE FROM read_uploads;", []) {
+            return Err(DBError::DataDeletionError(e.to_string()))
+        }
         match self.conn.execute(
             "UPDATE chip_reads SET uploaded=?1;",
             [read::READ_UPLOADED_FALSE]
@@ -810,5 +902,73 @@ impl super::Database for SQLite {
             return Ok(count);
         }
         return Err(DBError::ConnectionError(String::from("error starting transaction")));
+    }
+
+    fn get_reads_not_uploaded_to(&self, api_id: i64, limit: usize) -> Result<Vec<read::Read>, DBError> {
+        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded
+                FROM chip_reads c
+                WHERE NOT EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = c.chip_id AND u.api_id = ?1)
+                ORDER BY chip_id LIMIT ?2;") {
+            Ok(stmt) => stmt,
+            Err(e) => return Err(DBError::ConnectionError(e.to_string()))
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let results = match stmt.query_map(
+            [api_id, limit],
+            |row| {
+                Ok(read::Read::new(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            }) {
+                Ok(r) => r,
+                Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
+            };
+        let mut output: Vec<read::Read> = Vec::new();
+        for row in results {
+            match row {
+                Ok(r) => output.push(r),
+                Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
+            }
+        }
+        Ok(output)
+    }
+
+    fn mark_reads_uploaded_to(&mut self, api_id: i64, reads: &Vec<read::Read>) -> Result<usize, DBError> {
+        if let Ok(tx) = self.conn.transaction() {
+            let mut count = 0;
+            {
+                let mut insert = match tx.prepare("INSERT OR IGNORE INTO read_uploads (chip_id, api_id) VALUES (?1, ?2);") {
+                    Ok(stmt) => stmt,
+                    Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
+                };
+                let mut refresh = match tx.prepare(&format!("{REFRESH_UPLOADED} WHERE chip_id = ?1;")) {
+                    Ok(stmt) => stmt,
+                    Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
+                };
+                for r in reads {
+                    match insert.execute([r.id(), api_id]) {
+                        Ok(n) => count += n,
+                        Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
+                    }
+                    if let Err(e) = refresh.execute([r.id()]) {
+                        return Err(DBError::DataInsertionError(e.to_string()))
+                    }
+                }
+            }
+            if let Err(e) = tx.commit() {
+                return Err(DBError::DataInsertionError(e.to_string()));
+            }
+            return Ok(count);
+        }
+        Err(DBError::ConnectionError(String::from("error starting transaction")))
     }
 }

@@ -33,6 +33,7 @@ pub fn setup_tests(path: &str) -> SQLite {
         "DROP TABLE IF EXISTS participants;",
         "DROP TABLE IF EXISTS readers;",
         "DROP TABLE IF EXISTS chip_reads;",
+        "DROP TABLE IF EXISTS read_uploads;",
         "DROP TABLE IF EXISTS settings;",
     ];
     for table in drop_tables {
@@ -124,3 +125,4 @@ mod readers;
 mod apis;
 mod reads;
 mod recent_reads;
+mod read_uploads;

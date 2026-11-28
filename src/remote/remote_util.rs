@@ -198,7 +198,7 @@ pub fn upload_saved_reads(
         println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), e_count);
         errors += e_count;
         if let Ok(mut sq) = sqlite.lock() {
-            if let Err(e) = sq.update_reads_status(&modified_reads) {
+            if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &modified_reads) {
                 println!("Error updating uploaded reads: {e}");
             }
         }
@@ -207,4 +207,4 @@ pub fn upload_saved_reads(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

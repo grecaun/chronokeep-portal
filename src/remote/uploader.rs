@@ -18,17 +18,43 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
 
-use reqwest::StatusCode;
 use serde::Serialize;
 
 use crate::{control::{Control, socket::write_uploader_status}, database::{Database, sqlite}, defaults, network::api, objects::read, remote::uploader::info::UploadInfo};
-use crate::remote::remote_util;
+use crate::remote::remote_util::{self, NUMBER_READS_PER_UPLOAD};
 
 pub mod info;
 
 /// Upload as soon as this many new reads have come in, without waiting for the
 /// upload interval.
 pub const UPLOAD_READ_THRESHOLD: usize = 25;
+
+/// Most reads sent to one API in one pass. When there are more (say, an API just
+/// turned on catching up), the next pass starts straight away, so a stop never
+/// waits on a long backlog.
+pub const MAX_READS_PER_PASS: usize = 20 * NUMBER_READS_PER_UPLOAD;
+
+/// Uploads `reads` to `api`, returning the reads it took and the number of failed
+/// requests. If the API has been `failing`, one batch is sent first, and the rest
+/// only if that one works, so an API that's down costs one request a pass.
+fn upload_to_api(
+    http_client: &reqwest::blocking::Client,
+    api: &api::Api,
+    mut reads: Vec<read::Read>,
+    failing: bool,
+) -> (Vec<read::Read>, usize) {
+    if !failing || reads.len() <= NUMBER_READS_PER_UPLOAD {
+        return remote_util::upload_all_reads(http_client, api, reads);
+    }
+    let rest = reads.split_off(NUMBER_READS_PER_UPLOAD);
+    let (mut uploaded, e_count) = remote_util::upload_all_reads(http_client, api, reads);
+    if e_count > 0 {
+        return (uploaded, e_count);
+    }
+    let (mut more, e_count) = remote_util::upload_all_reads(http_client, api, rest);
+    uploaded.append(&mut more);
+    (uploaded, e_count)
+}
 
 /// What the upload loop is waiting on between uploads.
 #[derive(Default)]
@@ -161,7 +187,6 @@ impl Uploader {
     }
 
     pub fn run(&self) {
-        let mut err_count: usize = 0;
         // This run replaces any earlier one: that one sees the change and finishes,
         // and this one waits for it, so only one ever uploads.
         let my_run = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -190,7 +215,7 @@ impl Uploader {
             *r = Status::Running;
         }
         // let everyone know we're running
-        self.update_control_socks(err_count);
+        self.update_control_socks(0);
         let http_client: reqwest::blocking::Client;
         match remote_util::http_client(Duration::from_secs(5)) {
             Ok(client) => {
@@ -206,6 +231,9 @@ impl Uploader {
                 return;
             },
         }
+        // Consecutive failed upload requests for each Remote API, by API id.
+        let mut failures: HashMap<i64, usize> = HashMap::new();
+        let mut warned_no_api = false;
         // work loop
         loop {
             // exit our loop if this run was stopped or replaced by a newer one
@@ -226,105 +254,73 @@ impl Uploader {
                 state.new_reads = 0;
                 state.wake = false;
             }
-            let mut to_upload: Vec<read::Read> = Vec::new();
-            let mut upload_apis: Vec<api::Api> = Vec::new();
-            // get our reads and then upload them
-            // check error count
-            // if there are 2 or more errors then don't try to grab the database mutex, instead check net first
-            // if the chronokeep results api health endpoint isn't reachable then the rest of the internet
-            // is probably not reachable
-            // one error could just be random, two means it's happened multiple times in a row
-            // and a check to the health endpoint is a quick way to save some work
-            let mut attempt_upload = true;
-            if err_count > 1 {
-                attempt_upload = false;
-                match http_client.get("https://api.chronokeep.com/health").send() {
-                    Ok(resp) => {
-                        match resp.status() {
-                            StatusCode::OK | StatusCode::NO_CONTENT => {
-                                attempt_upload = true;
-                            }
-                            _ => {
-                                err_count += 1;
-                            }
-                        }
+            let mut apis: Vec<api::Api> = Vec::new();
+            if let Ok(sq) = self.sqlite.lock() {
+                match sq.get_apis() {
+                    Ok(all) => {
+                        apis = all.into_iter().filter(|a| {
+                            (a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF) && a.enabled()
+                        }).collect();
                     },
-                    Err(_) => {
-                        err_count += 1;
+                    Err(e) => {
+                        println!("Unable to get apis: {e}");
                     }
                 }
-                self.update_control_socks(err_count);
             }
-            if attempt_upload {
+            // Keep running with no API turned on; uploads start once one is.
+            if apis.is_empty() {
+                if !warned_no_api {
+                    println!("No remote API turned on. Waiting for one.");
+                    warned_no_api = true;
+                }
+            } else {
+                warned_no_api = false;
+            }
+            failures.retain(|id, _| apis.iter().any(|a| a.id() == *id));
+            // APIs that are working go first, so one that's down doesn't hold them up.
+            apis.sort_by_key(|a| failures.get(&a.id()).copied().unwrap_or(0));
+            // Set when an API has more reads waiting than one pass sends.
+            let mut more_waiting = false;
+            for api in &apis {
+                if self.generation.load(Ordering::SeqCst) != my_run {
+                    break;
+                }
+                // Each API gets the reads it hasn't been sent yet, so one turned on
+                // later (or that was down) catches up on everything it missed.
+                let mut to_upload: Vec<read::Read> = Vec::new();
                 if let Ok(sq) = self.sqlite.lock() {
-                    match sq.get_apis() {
-                        Ok(apis) => {
-                            let mut found = false;
-                            for api in apis {
-                                if api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF {
-                                    found = true;
-                                    upload_apis.push(api.clone());
-                                }
-                            }
-                            if found == false {
-                                println!("No remote API set up.");
-                                break;
-                            }
-                            match sq.get_not_uploaded_reads() {
-                                Ok(mut reads) => {
-                                    to_upload.append(&mut reads);
-                                },
-                                Err(e) => {
-                                    println!("Error getting reads to upload: {e}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            println!("Unable to get apis: {e}");
-                        }
+                    match sq.get_reads_not_uploaded_to(api.id(), MAX_READS_PER_PASS) {
+                        Ok(reads) => to_upload = reads,
+                        Err(e) => println!("Error getting reads to upload to {}: {e}", api.nickname()),
                     }
                 }
-                // upload any reads we found in the database if we found our remote API(s)
-                let mut mod_reads: HashMap<i64, read::Read> = HashMap::new();
-                let mut mod_read_count: HashMap<i64, usize> = HashMap::new();
-                for api in &upload_apis {
-                    if to_upload.len() > 0 && api.enabled() {
-                        println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
-                        let (modified_reads, e_count) = remote_util::upload_all_reads(&http_client, &api, to_upload.clone());
-                        println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), e_count);
-                        for read in modified_reads.iter() {
-                            if mod_read_count.contains_key(&read.id()) {
-                                let count = mod_read_count.get(&read.id()).unwrap();
-                                mod_read_count.insert(read.id(), count + 1);
-                            } else {
-                                mod_read_count.insert(read.id(), 1);
-                            }
-                            mod_reads.insert(read.id(), read.clone());
-                        }
-                        if e_count > 0 {
-                            err_count += e_count;
-                        } else if err_count != 0 {
-                            err_count = 0;
-                        }
-                        self.update_control_socks(err_count);
-                    }
+                if to_upload.is_empty() {
+                    continue;
                 }
-                let mut updatable_reads: Vec<read::Read> = Vec::new();
-                for (read_id, read) in mod_reads.iter() {
-                    if mod_read_count.get(read_id) == Some(&upload_apis.len()) {
-                        updatable_reads.push(read.clone());
-                    }
-                }
-                if let Ok(mut sq) = self.sqlite.lock() {
-                    match sq.update_reads_status(&updatable_reads) {
-                        Ok(_) => {},
-                        Err(e) => {
+                let full_pass = to_upload.len() >= MAX_READS_PER_PASS;
+                let failing = failures.get(&api.id()).copied().unwrap_or(0) > 1;
+                println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
+                let (uploaded, e_count) = upload_to_api(&http_client, api, to_upload, failing);
+                println!("Uploaded {} reads to {} at {}. Error count: {}", uploaded.len(), api.nickname(), api.uri(), e_count);
+                if !uploaded.is_empty() {
+                    if let Ok(mut sq) = self.sqlite.lock() {
+                        if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &uploaded) {
                             println!("Error updating uploaded reads: {e}");
                         }
                     }
                 }
+                if e_count > 0 {
+                    *failures.entry(api.id()).or_insert(0) += e_count;
+                } else {
+                    failures.remove(&api.id());
+                    more_waiting |= full_pass;
+                }
+                self.update_control_socks(failures.values().sum());
             }
-
+            if more_waiting {
+                // Carry on straight away with the rest.
+                continue;
+            }
             let mut upload_pause: u64 = defaults::DEFAULT_UPLOAD_INTERVAL;
             if let Ok(control) = self.control.lock() {
                 upload_pause = control.upload_interval;

@@ -30,7 +30,7 @@ use crate::network::api::{self, Api};
 use crate::objects::read::{self, Read as ChipRead};
 
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
     /// Accept every read.
     Ok,
     /// Say one fewer read was saved than was sent.
@@ -43,7 +43,7 @@ enum Mode {
 
 /// A pretend Remote API. Returns its URL and the number of reads in each
 /// request it got.
-fn fake_remote(mode: Mode) -> (String, Arc<Mutex<Vec<usize>>>) {
+pub(crate) fn fake_remote(mode: Mode) -> (String, Arc<Mutex<Vec<usize>>>) {
     fake_remote_with(mode, Arc::new(|| {}))
 }
 
@@ -114,14 +114,14 @@ fn api_for(url: &str) -> Api {
     Api::new(1, String::from("Test"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("key"), String::from(url), true, false, String::from("pc"))
 }
 
-fn reads(n: usize) -> Vec<ChipRead> {
+pub(crate) fn reads(n: usize) -> Vec<ChipRead> {
     (0..n).map(|i| ChipRead::new(
         i as i64 + 1, format!("{}", 1000 + i), 1_700_000_000 + i as i64, 0, 1_700_000_000 + i as i64, 0, 1,
         String::from("Finish"), String::from("-50"), read::READ_UPLOADED_FALSE,
     )).collect()
 }
 
-fn client() -> reqwest::blocking::Client {
+pub(crate) fn client() -> reqwest::blocking::Client {
     reqwest::blocking::ClientBuilder::new().timeout(Duration::from_secs(5)).build().unwrap()
 }
 

@@ -31,8 +31,11 @@ portal is stopping is logged).
 Reads are uploaded to Chronokeep Remote APIs (`https://remote.chronokeep.com/` or a self-hosted
 one) using an API key.
 * **Auto upload** (off by default) uploads every **upload interval** (seconds, default `5`), or
-  as soon as 25 new reads are waiting, whichever comes first. Reads go up in batches of 100 and
-  are marked uploaded once the API confirms them.
+  as soon as 25 new reads are waiting, whichever comes first. Reads go up in batches of 100 to
+  every Remote API that's turned on. Portal records which API confirmed each read, so an API
+  that's turned on later, or was unreachable for a while, is sent every read it missed. A read
+  shows as uploaded once every Remote API that's turned on has it. An API that keeps failing
+  is tried with one batch each upload before the rest is sent, and never holds up the others.
 * A **manual upload** sends everything not yet uploaded, optionally only a time range or a
   single reader.
 

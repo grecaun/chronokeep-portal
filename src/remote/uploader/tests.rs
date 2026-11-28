@@ -76,7 +76,7 @@ fn wake_stops_waiting() {
 /// An uploader with one Remote API and no reads, so a run just waits out its upload interval.
 fn uploader(path: &str) -> (Arc<Uploader>, Arc<Mutex<sqlite::SQLite>>) {
     let mut sq = crate::database::sqlite::tests::setup_tests(path);
-    // The uploader stops if there's no Remote API; with no reads it's never contacted.
+    // With no reads the Remote API is never contacted.
     sq.save_api(&api::Api::new(0, String::from("Test"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("key"), String::from("http://127.0.0.1:9/"), true, false, String::from("pc"))).unwrap();
     let control = Arc::new(Mutex::new(Control::new(&mut sq).unwrap()));
     let sqlite = Arc::new(Mutex::new(sq));
@@ -193,4 +193,139 @@ fn stop_while_a_start_is_waiting_ends_stopped() {
     drop(up);
     drop(sqlite);
     _ = std::fs::remove_file(path);
+}
+
+use crate::remote::remote_util::tests::{client, fake_remote, reads as test_reads, Mode};
+
+fn remote(id: i64, name: &str, url: &str, enabled: bool) -> api::Api {
+    api::Api::new(id, String::from(name), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), format!("{name}-key"), String::from(url), enabled, false, String::from("pc"))
+}
+
+/// An uploader whose database `setup` fills in.
+fn uploader_with(path: &str, setup: impl FnOnce(&mut sqlite::SQLite)) -> (Arc<Uploader>, Arc<Mutex<sqlite::SQLite>>) {
+    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    setup(&mut sq);
+    let control = Arc::new(Mutex::new(Control::new(&mut sq).unwrap()));
+    let sqlite = Arc::new(Mutex::new(sq));
+    let up = Arc::new(Uploader::new(
+        Arc::new(Mutex::new(true)),
+        sqlite.clone(),
+        Arc::new(Mutex::new(Default::default())),
+        control,
+        Arc::new(Mutex::new(UploadInfo::new(Status::Unknown, 0, 0))),
+    ));
+    (up, sqlite)
+}
+
+/// Waits until the API with id `api_id` has no reads left to be sent.
+fn wait_until_sent(sqlite: &Arc<Mutex<sqlite::SQLite>>, api_id: i64) {
+    let begin = Instant::now();
+    loop {
+        if sqlite.lock().unwrap().get_reads_not_uploaded_to(api_id, 1).unwrap().is_empty() {
+            return;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(10), "reads never all reached api {api_id}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn total(batches: &Arc<Mutex<Vec<usize>>>) -> usize {
+    batches.lock().unwrap().iter().sum()
+}
+
+#[test]
+fn an_api_turned_on_later_gets_every_read() {
+    let path = "./test_uploader_backfill.sqlite";
+    let (url_a, batches_a) = fake_remote(Mode::Ok);
+    let (url_b, batches_b) = fake_remote(Mode::Ok);
+    let (mut a, mut b) = (0, 0);
+    let (up, sqlite) = uploader_with(path, |sq| {
+        a = sq.save_api(&remote(0, "a", &url_a, true)).unwrap();
+        b = sq.save_api(&remote(0, "b", &url_b, false)).unwrap();
+        sq.save_reads(&test_reads(150)).unwrap();
+    });
+    let run = start(&up);
+    wait_until_sent(&sqlite, a);
+    assert_eq!(total(&batches_a), 150);
+    assert_eq!(total(&batches_b), 0, "a turned off API gets nothing");
+    // Before, reads sent while b was off were never marked uploaded, so a got them again every pass.
+    assert!(sqlite.lock().unwrap().get_all_reads().unwrap().iter().all(|r| r.uploaded() == read::READ_UPLOADED_TRUE));
+
+    sqlite.lock().unwrap().save_api(&remote(b, "b", &url_b, true)).unwrap();
+    up.wake();
+    wait_until_sent(&sqlite, b);
+    assert_eq!(total(&batches_b), 150, "b caught up on everything");
+    assert_eq!(total(&batches_a), 150, "a wasn't sent anything twice");
+
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn an_api_that_is_down_does_not_stop_the_others() {
+    let path = "./test_uploader_one_down.sqlite";
+    // Nothing listens here once the listener is dropped.
+    let down = format!("http://{}/", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let (url_b, batches_b) = fake_remote(Mode::Ok);
+    let (mut a, mut b) = (0, 0);
+    let (up, sqlite) = uploader_with(path, |sq| {
+        a = sq.save_api(&remote(0, "a", &down, true)).unwrap();
+        b = sq.save_api(&remote(0, "b", &url_b, true)).unwrap();
+        sq.save_reads(&test_reads(120)).unwrap();
+    });
+    let run = start(&up);
+    wait_until_sent(&sqlite, b);
+    assert_eq!(total(&batches_b), 120);
+    assert_eq!(sqlite.lock().unwrap().get_reads_not_uploaded_to(a, 1000).unwrap().len(), 120, "a still has them all waiting");
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn reads_past_one_pass_are_sent_without_waiting() {
+    let path = "./test_uploader_many_passes.sqlite";
+    let (url, batches) = fake_remote(Mode::Ok);
+    let n = MAX_READS_PER_PASS + 50;
+    let mut a = 0;
+    let (up, sqlite) = uploader_with(path, |sq| {
+        a = sq.save_api(&remote(0, "a", &url, true)).unwrap();
+        sq.save_reads(&test_reads(n)).unwrap();
+    });
+    let begin = Instant::now();
+    let run = start(&up);
+    wait_until_sent(&sqlite, a);
+    // The upload interval is several seconds; the second pass didn't wait for it.
+    assert!(begin.elapsed() < Duration::from_secs(4), "took {:?}", begin.elapsed());
+    assert_eq!(total(&batches), n);
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_failing_api_is_tried_with_one_batch_first() {
+    let (url, batches) = fake_remote(Mode::Status500);
+    let api = remote(1, "a", &url, true);
+    let (done, errors) = upload_to_api(&client(), &api, test_reads(250), true);
+    assert!(done.is_empty());
+    assert_eq!(errors, 1);
+    assert_eq!(*batches.lock().unwrap(), vec![100], "only the first batch was tried");
+}
+
+#[test]
+fn a_failing_api_that_answers_gets_the_rest() {
+    let (url, batches) = fake_remote(Mode::Ok);
+    let api = remote(1, "a", &url, true);
+    let (done, errors) = upload_to_api(&client(), &api, test_reads(250), true);
+    assert_eq!(done.len(), 250);
+    assert_eq!(errors, 0);
+    assert_eq!(*batches.lock().unwrap(), vec![100, 100, 50]);
 }
