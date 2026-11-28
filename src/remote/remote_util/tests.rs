@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{upload_all_reads, upload_saved_reads, NUMBER_READS_PER_UPLOAD};
+use super::{post_reads, upload_all_reads, upload_reads_to, upload_saved_reads, UploadFailure, NUMBER_READS_PER_UPLOAD};
 use crate::database::{sqlite::tests::setup_tests, Database};
 use crate::network::api::{self, Api};
 use crate::objects::read::{self, Read as ChipRead};
@@ -39,6 +39,8 @@ pub(crate) enum Mode {
     Status500,
     /// Fail only the Nth request (1-based); accept the rest.
     FailRequest(usize),
+    /// Answer 400 to any request holding a read of this chip; accept the rest.
+    RejectChip(&'static str),
 }
 
 /// A pretend Remote API. Returns its URL and the number of reads in each
@@ -96,6 +98,8 @@ fn fake_remote_with(mode: Mode, on_request: Arc<dyn Fn() + Send + Sync>) -> (Str
                         Mode::Status500 => (500, 0),
                         Mode::FailRequest(k) if k == request_no => (500, 0),
                         Mode::FailRequest(_) => (200, n),
+                        Mode::RejectChip(chip) if v["reads"].as_array().map(|a| a.iter().any(|r| r["identifier"] == chip)).unwrap_or(false) => (400, 0),
+                        Mode::RejectChip(_) => (200, n),
                     };
                     let body = format!("{{\"count\":{count}}}");
                     let reason = if status == 200 { "OK" } else { "Internal Server Error" };
@@ -186,12 +190,13 @@ fn server_errors_are_counted() {
 }
 
 #[test]
-fn one_failed_batch_does_not_stop_the_rest() {
+fn a_server_error_stops_the_rest() {
+    // Before, every remaining batch was still tried against an API that was down.
     let n = NUMBER_READS_PER_UPLOAD;
     let (done, errors, batches) = run(2 * n + 10, Mode::FailRequest(2));
-    assert_eq!(batches.len(), 3);
+    assert_eq!(batches, vec![n, n], "nothing sent after the failed batch");
     assert_eq!(errors, 1);
-    assert_eq!(done.len(), n + 10);
+    assert_eq!(done.len(), n);
 }
 
 #[test]
@@ -244,4 +249,57 @@ fn saved_reads_with_no_remote_api_sends_nothing() {
     assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
     drop(sqlite);
     _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_read_the_api_turns_down_does_not_hold_back_the_rest() {
+    let n = NUMBER_READS_PER_UPLOAD;
+    let (url, batches) = fake_remote(Mode::RejectChip("1005"));
+    let all = reads(n + 20);
+    let out = upload_reads_to(&client(), &api_for(&url), &all, &|| true);
+    assert!(!out.stopped);
+    assert_eq!(out.errors, 1, "only the batch holding the bad read failed");
+    assert_eq!(out.rejected.len(), 1);
+    assert_eq!(out.rejected[0].chip(), "1005");
+    assert_eq!(out.uploaded.len(), n + 19);
+    // The batch, then that batch's reads one at a time, then the last batch.
+    let b = batches.lock().unwrap().clone();
+    assert_eq!(b.len(), 1 + n + 1);
+    assert_eq!(b[0], n);
+    assert!(b[1..=n].iter().all(|&x| x == 1));
+    assert_eq!(b[n + 1], 20);
+}
+
+#[test]
+fn a_server_that_never_counts_right_turns_everything_down() {
+    let (url, _) = fake_remote(Mode::ShortCount);
+    let out = upload_reads_to(&client(), &api_for(&url), &reads(3), &|| true);
+    assert!(out.uploaded.is_empty());
+    assert_eq!(out.rejected.len(), 3);
+    assert!(!out.stopped);
+}
+
+#[test]
+fn keep_going_stops_between_requests() {
+    let (url, batches) = fake_remote(Mode::Ok);
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let keep_going = || sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1;
+    let out = upload_reads_to(&client(), &api_for(&url), &reads(3 * NUMBER_READS_PER_UPLOAD), &keep_going);
+    assert!(out.stopped);
+    assert_eq!(out.uploaded.len(), NUMBER_READS_PER_UPLOAD);
+    assert_eq!(batches.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_api_key_that_cannot_be_sent_is_an_error_not_a_panic() {
+    let (url, batches) = fake_remote(Mode::Ok);
+    let mut api = api_for(&url);
+    api = Api::new(api.id(), String::from("Test"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("key\nwith newline"), String::from(&url), true, false, String::from("pc"));
+    let result = post_reads(&client(), &api, &reads(1));
+    assert!(matches!(result, Err(UploadFailure::Unavailable(_))), "{result:?}");
+    // Not worth trying read by read, and nothing reached the server.
+    let out = upload_reads_to(&client(), &api, &reads(3), &|| true);
+    assert!(out.stopped);
+    assert!(out.rejected.is_empty());
+    assert!(batches.lock().unwrap().is_empty());
 }

@@ -129,3 +129,14 @@ fn notifications_from_portal_exit() {
         assert!(parse_request(&message).is_err(), "{kind} should no longer be accepted");
     }
 }
+
+#[test]
+fn manual_reads_are_not_a_request() {
+    // Adding reads by hand on portal was removed; the command is now unknown.
+    let msg = concat!(
+        "{\"command\":\"reads_add\",\"read\":{\"identifier\":\"123\",\"seconds\":1700000000,\"milliseconds\":0,",
+        "\"reader_seconds\":1700000000,\"reader_milliseconds\":0,\"antenna\":0,\"reader\":\"\",\"rssi\":\"\",",
+        "\"ident_type\":\"bib\",\"type\":\"manual\"}}"
+    );
+    assert!(super::parse_request(msg).is_err());
+}

@@ -33,14 +33,23 @@ pub struct MsgTypeInfo {
     pub id: u32,
 }
 
+/// Length of the header every LLRP message starts with.
+pub const MSG_HEADER_LENGTH: usize = 10;
+
+/// Reads a message header. `buf` must hold at least the 10 byte header. A length
+/// shorter than the header itself can't be a real message, so it's an error: it
+/// means the stream is out of step.
 pub fn get_msg_type(buf: &[u8]) -> Result<MsgTypeInfo, &'static str> {
+    if buf.len() < MSG_HEADER_LENGTH {
+        return Err("message header cut short")
+    }
     let bits: u16 = (u16::from(buf[0]) << 8) + u16::from(buf[1]);
     let length: u32 = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
     let id: u32 = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
     let vers = ( bits & VERSION ) >> 10;
-    //if vers != 1 && vers != 2 {
-    //    return Err("invalid version specified")
-    //}
+    if (length as usize) < MSG_HEADER_LENGTH {
+        return Err("message length shorter than its header")
+    }
     Ok(MsgTypeInfo {
         version: vers,
         kind: bits & MSG_TYPE,
@@ -54,7 +63,7 @@ pub const TV_RESERVED:      u16 = 0x8000; // 1000 0000 0000 0000
 pub const TV_TYPE:          u16 = 0x7F00; // 0111 1111 0000 0000
 
 // TLV parameter masks
-pub const PARAM_RESERVED:   u16 = 0xFA00; // 1111 1100 0000 0000
+pub const PARAM_RESERVED:   u16 = 0xFC00; // 1111 1100 0000 0000
 pub const PARAM_TYPE:       u16 = 0x03FF; // 0000 0011 1111 1111
 pub const PARAM_LENGTH:     u32 = 0xFFFF; // 1111 1111 1111 1111
 
@@ -103,6 +112,7 @@ pub fn tv_length_dict(kind: u16) -> u16 {
         parameter_types::CHANNEL_INDEX |
         parameter_types::TAG_SEEN_COUNT |
         parameter_types::CLIENT_REQUEST_OP_SPEC_RESULT |
+        parameter_types::OP_SPEC_ID |
         parameter_types::C1G2_PC |
         parameter_types::C1G2_XPCW1 |
         parameter_types::C1G2_XPCW2 |

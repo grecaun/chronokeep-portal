@@ -11,7 +11,12 @@ desktop, its own web page, or an optional screen and buttons on the portal itsel
 ### Readers and reads
 * Portal talks to Zebra readers over LLRP (port `5084` by default). Readers are saved in the
   database; those marked to auto connect are connected a minute after portal starts, and
-  portal reconnects if a connection drops.
+  portal reconnects if a connection drops, if the reader stops reading on its own, or if what
+  it sends can't be read. It gives up after 30 attempts in a row.
+* Portal waits for the reader to accept the connection before setting it up. If another
+  program already has the reader, the log says so.
+* Reads the reader held while portal was disconnected keep the time the reader saw them,
+  not the time they arrived.
 * Each reader sends tag reports. A chip seen several times within the **read window** becomes
   one read, keeping the sighting with the strongest signal. The window is in tenths of a
   second (default `20`, two seconds).
@@ -34,10 +39,17 @@ one) using an API key.
   as soon as 25 new reads are waiting, whichever comes first. Reads go up in batches of 100 to
   every Remote API that's turned on. Portal records which API confirmed each read, so an API
   that's turned on later, or was unreachable for a while, is sent every read it missed. A read
-  shows as uploaded once every Remote API that's turned on has it. An API that keeps failing
-  is tried with one batch each upload before the rest is sent, and never holds up the others.
-* A **manual upload** sends everything not yet uploaded, optionally only a time range or a
-  single reader.
+  shows as uploaded once every Remote API that's turned on has it.
+* When an API can't be reached, times out, or has a server error, portal stops sending to it
+  until the next upload, and an API that's down never holds up the others. When an API turns
+  a batch down, portal sends that batch again one read at a time and moves on past any read
+  it still won't take; those reads are tried again when portal next starts.
+* Reads only come from readers; portal doesn't take reads entered by hand (a `reads_add`
+  command gets an unknown command error). Reads entered by hand on older versions keep
+  whether they were a chip or bib number, so they still upload as what they were.
+* A **manual upload** sends every read, or only a time range or a single reader, whether or
+  not it was uploaded before.
+* Changing an API's URI or key counts as a new server, so it's sent every read again.
 
 ### Heartbeats
 For each Remote API with heartbeat turned on, portal sends a heartbeat as soon as it starts

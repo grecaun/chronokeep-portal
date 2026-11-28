@@ -175,7 +175,7 @@ fn update_to_v7_counts_uploaded_reads_as_sent_to_enabled_apis() {
         // the first two reads marked uploaded.
         sq.conn.execute("DROP TABLE read_uploads;", []).unwrap();
         sq.conn.execute("UPDATE chip_reads SET uploaded = 1 WHERE seconds < 1700000002;", []).unwrap();
-        sq.update(6, super::super::DATABASE_VERSION).unwrap();
+        sq.update(6, 7).unwrap();
 
         let all = sq.get_all_reads().unwrap();
         assert_eq!(ids(&sq.get_reads_not_uploaded_to(on, 100).unwrap()), ids(&all[2..]));
@@ -284,6 +284,82 @@ fn compact_switches_an_old_database_to_auto_vacuum() {
         assert_eq!(sq.get_all_reads().unwrap().len(), 999, "reads kept");
         // Once switched there's nothing left to reclaim.
         assert!(!sq.compact().unwrap().vacuumed);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn manual_bib_reads_keep_their_type() {
+    // Before, every read came back from the database as a chip read from a reader.
+    let path = "./test_reads_keep_type.sqlite";
+    {
+        let mut sq = fresh(path);
+        let bib = read::Read::new(0, String::from("123"), 1_700_000_000, 0, 1_700_000_000, 0, 0,
+            String::from("Finish"), String::from(""), read::READ_UPLOADED_FALSE)
+            .with_type(String::from(read::READ_IDENT_TYPE_BIB), String::from(read::READ_KIND_MANUAL));
+        sq.save_reads(&vec![bib]).unwrap();
+        sq.save_reads(&new_reads(1)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        assert_eq!(all[0].ident_type(), read::READ_IDENT_TYPE_BIB);
+        assert_eq!(all[0].kind(), read::READ_KIND_MANUAL);
+        assert_eq!(all[1].ident_type(), read::READ_IDENT_TYPE_CHIP);
+        assert_eq!(all[1].kind(), read::READ_KIND_CHIP);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        let pending = sq.get_reads_not_uploaded_to(a, 10).unwrap();
+        assert_eq!(pending[0].ident_type(), read::READ_IDENT_TYPE_BIB);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn update_to_v8_keeps_existing_reads_as_chip_reads() {
+    let path = "./test_reads_v8.sqlite";
+    {
+        let mut sq = fresh(path);
+        sq.save_reads(&new_reads(2)).unwrap();
+        // Put chip_reads back to how version 7 left it.
+        sq.conn.execute_batch("ALTER TABLE chip_reads DROP COLUMN ident_type; ALTER TABLE chip_reads DROP COLUMN kind;").unwrap();
+        sq.update(7, super::super::DATABASE_VERSION).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|r| r.ident_type() == read::READ_IDENT_TYPE_CHIP && r.kind() == read::READ_KIND_CHIP));
+        assert_eq!(sq.get_setting(super::super::DATABASE_VERSION_SETTING).unwrap().value(), "8");
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn pointing_an_api_somewhere_else_starts_it_over() {
+    let path = "./test_read_uploads_new_uri.sqlite";
+    {
+        let mut sq = fresh(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(3)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        sq.mark_reads_uploaded_to(a, &all).unwrap();
+        // Turning it off and on keeps what it was sent.
+        sq.save_api(&remote(a, "a", false)).unwrap();
+        sq.save_api(&remote(a, "a", true)).unwrap();
+        assert!(sq.get_reads_not_uploaded_to(a, 10).unwrap().is_empty());
+        // A new URI is a different server.
+        let moved = api::Api::new(a, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF),
+            String::from("a-key"), String::from("http://elsewhere.example/"), true, false, String::from("pc"));
+        sq.save_api(&moved).unwrap();
+        assert_eq!(sq.get_reads_not_uploaded_to(a, 10).unwrap().len(), 3);
+    }
+    finalize_tests(path);
+}
+
+#[test]
+fn not_uploaded_reads_after_an_id() {
+    let path = "./test_read_uploads_after.sqlite";
+    {
+        let mut sq = fresh(path);
+        let a = sq.save_api(&remote(0, "a", true)).unwrap();
+        sq.save_reads(&new_reads(5)).unwrap();
+        let all = sq.get_all_reads().unwrap();
+        let after = sq.get_reads_not_uploaded_to_after(a, all[1].id(), 10).unwrap();
+        assert_eq!(ids(&after), ids(&all[2..]));
     }
     finalize_tests(path);
 }

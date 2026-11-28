@@ -49,7 +49,6 @@ pub enum Errors {
     NotRunning,
     NoRemoteApi,
     StartingUp,
-    InvalidRead,
     NotAllowed {
         message: String,
     },

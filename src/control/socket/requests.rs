@@ -18,7 +18,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use serde::Deserialize;
 
-use crate::{network::api, objects::{read, setting::Setting}};
+use crate::{network::api, objects::setting::Setting};
 
 use super::notifications;
 
@@ -92,9 +92,6 @@ pub enum Request {
     ReaderStopAll,
     ReaderGetAll,
     // Reads related requests
-    ReadsAdd {
-        read: read::Read
-    },
     ReadsDeleteAll,
     ReadsDelete {
         start_seconds: i64,

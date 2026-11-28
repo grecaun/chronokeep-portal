@@ -16,14 +16,18 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{sync::{Arc, Mutex}, thread::{self, JoinHandle}, time::Duration};
+use std::{sync::{Arc, Mutex}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 
 use crate::{control::{self, socket::{self, MAX_CONNECTED}, sound::SoundNotifier}, database::sqlite, notifier, processor::{self}, remote::uploader};
+
+use super::ReaderStatus;
 
 // Total potential time before reconnect attempts are stopped
 // is WAITING_PERIOD_SECONDS * RECONNECT_ATTEMPTS
 pub const WAITING_PERIOD_SECONDS: u64 = 1;
 pub const RECONNECT_ATTEMPTS: i32 = 30;
+/// How long a connection attempt has to get the reader reading.
+pub const CONNECT_WAIT_SECONDS: u64 = 15;
 
 #[derive(Clone)]
 pub struct Reconnector {
@@ -73,112 +77,124 @@ impl Reconnector {
         }
     }
 
-    pub fn run(self) {
-        // Try to connect at most 5 times.
-        if self.count > RECONNECT_ATTEMPTS {
-            return;
-        }
-        println!("Attempting to reconnect to reader. Attempt {0}.", self.count);
-        if let Ok(mut readers) = self.readers.lock() {
-            match readers.iter().position(|x| x.id() == self.id) {
-                Some(ix) => {
-                    let mut old_reader = readers.remove(ix);
-                    println!("Reconnecting to reader {}.", old_reader.nickname());
-                    old_reader.set_control_sockets(self.control_sockets.clone());
-                    old_reader.set_readers(self.readers.clone());
-                    old_reader.set_read_repeaters(self.read_repeaters.clone());
-                    old_reader.set_uploader(self.uploader.clone());
-                    let reconnector = Reconnector::new(
-                        self.readers.clone(),
-                        self.joiners.clone(),
-                        self.control_sockets.clone(),
-                        self.read_repeaters.clone(),
-                        self.control.clone(),
-                        self.sqlite.clone(),
-                        self.read_saver.clone(),
-                        self.sound.clone(),
-                        self.id,
-                        1,
-                        self.notifier.clone(),
-                        self.uploader.clone(),
-                    );
-                    println!("Initializing reader.");
-                    match old_reader.connect(
-                            &self.sqlite.clone(),
-                            &self.control.clone(),
-                            &self.read_saver.clone(),
-                            self.sound.clone(),
-                            Some(reconnector),
-                            self.notifier.clone(),
-                        ) {
-                        Ok(j) => {
-                            if let Ok(mut join) = self.joiners.lock() {
-                                join.push(j);
-                            }
-                        },
-                        Err(e) => {
-                            println!("Error connecting to reader: {e}");
-                            // wait for a few seconds before retrying
-                            readers.push(old_reader);
-                            thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
-                            let new_reconnector = Reconnector::new(
-                                self.readers.clone(),
-                                self.joiners.clone(),
-                                self.control_sockets.clone(),
-                                self.read_repeaters.clone(),
-                                self.control.clone(),
-                                self.sqlite.clone(),
-                                self.read_saver.clone(),
-                                self.sound.clone(),
-                                self.id,
-                                self.count + 1,
-                                self.notifier.clone(),
-                                self.uploader.clone(),
-                            );
-                            drop(readers);
-                            new_reconnector.run();
-                            // return so only on success will the control sockets be notified of changes
-                            return;
-                        }
-                    }
-                    // wait for a few milliseconds before checking if we're reading
-                    thread::sleep(Duration::from_millis(socket::CONNECTION_CHANGE_PAUSE));
-                    if old_reader.is_reading() != Some(true) {
-                        match old_reader.disconnect() {
-                            Ok(_) => {},
-                            Err(_) => {
-                                eprintln!("error attempting to disconnect from reader before reconnect attempt")
-                            },
-                        }
-                        readers.push(old_reader);
-                        thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
-                        let new_reconnector = Reconnector::new(
-                            self.readers.clone(),
-                            self.joiners.clone(),
-                            self.control_sockets.clone(),
-                            self.read_repeaters.clone(),
-                            self.control.clone(),
-                            self.sqlite.clone(),
-                            self.read_saver.clone(),
-                            self.sound.clone(),
-                            self.id,
-                            self.count + 1,
-                            self.notifier.clone(),
-                            self.uploader.clone(),
-                        );
-                        drop(readers);
-                        new_reconnector.run();
-                        // return so only on success will the control sockets be notified of changes
-                        return;
-                    }
-                    readers.push(old_reader);
-                },
-                None => {  },
+    /// Starts the count of attempts over, once the reader is reading again.
+    pub fn reset_attempts(&mut self) {
+        self.count = 1;
+    }
+
+    /// Tries to connect to the reader again, up to RECONNECT_ATTEMPTS times, until
+    /// it's reading. The readers list is locked only while connecting, never while
+    /// waiting, so everything else that uses it keeps working.
+    pub fn run(mut self) {
+        loop {
+            if self.count > RECONNECT_ATTEMPTS {
+                println!("Giving up reconnecting to reader after {RECONNECT_ATTEMPTS} attempts.");
+                return;
             }
-            println!("Sending reader updates to connected sockets.");
-            for (_, sock) in crate::control::client::connected(&self.control_sockets) {
-                _ = socket::write_reader_list(&sock, &readers);
+            println!("Attempting to reconnect to reader. Attempt {0}.", self.count);
+            match self.attempt() {
+                Attempt::Reading => {
+                    println!("Sending reader updates to connected sockets.");
+                    if let Ok(readers) = self.readers.lock() {
+                        for (_, sock) in crate::control::client::connected(&self.control_sockets) {
+                            _ = socket::write_reader_list(&sock, &readers);
+                        }
+                    }
+                    return;
+                },
+                Attempt::HandedOff => return,
+                Attempt::Failed => {
+                    thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
+                    self.count += 1;
+                },
             }
         }
     }
+
+    fn attempt(&self) -> Attempt {
+        let status = {
+            let Ok(mut readers) = self.readers.lock() else { return Attempt::HandedOff };
+            let Some(ix) = readers.iter().position(|x| x.id() == self.id) else {
+                // The reader was removed; nothing to reconnect.
+                return Attempt::HandedOff
+            };
+            let mut old_reader = readers.remove(ix);
+            println!("Reconnecting to reader {}.", old_reader.nickname());
+            old_reader.set_control_sockets(self.control_sockets.clone());
+            old_reader.set_readers(self.readers.clone());
+            old_reader.set_read_repeaters(self.read_repeaters.clone());
+            old_reader.set_uploader(self.uploader.clone());
+            // Takes over if this connection fails partway, carrying on the count.
+            let reconnector = Reconnector::new(
+                self.readers.clone(),
+                self.joiners.clone(),
+                self.control_sockets.clone(),
+                self.read_repeaters.clone(),
+                self.control.clone(),
+                self.sqlite.clone(),
+                self.read_saver.clone(),
+                self.sound.clone(),
+                self.id,
+                self.count + 1,
+                self.notifier.clone(),
+                self.uploader.clone(),
+            );
+            println!("Initializing reader.");
+            let result = old_reader.connect(
+                &self.sqlite,
+                &self.control,
+                &self.read_saver,
+                self.sound.clone(),
+                Some(reconnector),
+                self.notifier.clone(),
+            );
+            let status = old_reader.status.clone();
+            readers.push(old_reader);
+            match result {
+                Ok(j) => {
+                    if let Ok(mut join) = self.joiners.lock() {
+                        join.push(j);
+                    }
+                },
+                Err(e) => {
+                    println!("Error connecting to reader: {e}");
+                    return Attempt::Failed;
+                }
+            }
+            status
+        };
+        // Wait for the whole connect sequence, which can take a few seconds.
+        let deadline = Instant::now() + Duration::from_secs(CONNECT_WAIT_SECONDS);
+        loop {
+            let current = status.lock().map(|s| s.clone()).unwrap_or(ReaderStatus::Unknown);
+            match current {
+                ReaderStatus::Connected => return Attempt::Reading,
+                // The reading thread has ended. If it errored, its own reconnector
+                // (handed over above) tries again.
+                ReaderStatus::Errored | ReaderStatus::Disconnected => return Attempt::HandedOff,
+                _ => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                },
+            }
+        }
+        println!("Reader didn't finish connecting within {CONNECT_WAIT_SECONDS} seconds.");
+        if let Ok(mut readers) = self.readers.lock() {
+            if let Some(reader) = readers.iter_mut().find(|x| x.id() == self.id) {
+                if reader.disconnect().is_err() {
+                    eprintln!("error attempting to disconnect from reader before reconnect attempt")
+                }
+            }
+        }
+        Attempt::Failed
+    }
+}
+
+enum Attempt {
+    Reading,
+    /// Nothing more for this reconnector to do.
+    HandedOff,
+    Failed,
 }

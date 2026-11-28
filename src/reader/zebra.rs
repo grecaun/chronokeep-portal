@@ -16,17 +16,23 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use core::str;
-use std::{collections::HashMap, env, fs::{File, OpenOptions}, io::{ErrorKind, Read, Write}, net::{IpAddr, Shutdown, SocketAddr, TcpStream}, str::FromStr, sync::{self, Arc, Mutex}, thread::{self, JoinHandle}, time::{SystemTime, UNIX_EPOCH}};
+
+use std::{collections::HashMap, env, fs::{File, OpenOptions}, io::{ErrorKind, Read, Write}, net::{IpAddr, Shutdown, SocketAddr, TcpStream}, str::FromStr, sync::{self, Arc, Mutex}, thread::{self, JoinHandle}, time::{Instant, SystemTime, UNIX_EPOCH}};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
 
-use crate::{control::{self, socket::{self, MAX_CONNECTED}, sound::{SoundNotifier, SoundType}}, database::{sqlite, Database}, defaults, llrp::{self, bit_masks::ParamTypeInfo, message_types::{self, get_message_name}, parameter_types::{self, get_llrp_custom_message_name}}, notifier, objects::read, processor, reader::ANTENNA_STATUS_NONE, types};
+use crate::{control::{self, socket::{self, MAX_CONNECTED}, sound::{SoundNotifier, SoundType}}, database::{sqlite, Database}, defaults, llrp::{self, message_types::{self, get_message_name}, parameter_types::{self, get_llrp_custom_message_name}}, notifier, objects::read, processor, reader::ANTENNA_STATUS_NONE, types};
 
-use super::{reconnector::Reconnector, ReaderStatus, ANTENNA_STATUS_CONNECTED, ANTENNA_STATUS_DISCONNECTED, MAX_ANTENNAS};
+use super::{reconnector::Reconnector, ReaderStatus, MAX_ANTENNAS};
 
 pub mod requests;
+pub mod parse;
+
+pub use parse::TagData;
+
+#[cfg(test)]
+mod tests;
 
 pub const DEFAULT_ZEBRA_PORT: u16 = 5084;
 pub const BUFFER_SIZE: usize = 65536;
@@ -35,14 +41,57 @@ pub const TAG_LIMIT: usize = 50000;
 
 pub const WRITEABLE_FILE_PATH: &str = "PORTAL_WRITEABLE_FILE_PATH";
 pub const ZEBRA_SHIFT: &str = "PORTAL_ZEBRA_SHIFT";
+/// How long each read waits for data before the loop checks on everything else.
 pub const STREAM_TIMOUT_MILLISECONDS: u64 = 100;
+/// How long to wait for the reader to accept the connection.
+pub const CONNECT_TIMEOUT_MILLISECONDS: u64 = 2000;
+/// How long a write to the reader can take.
+pub const WRITE_TIMEOUT_MILLISECONDS: u64 = 1000;
+/// How long to wait for the reader's ConnectionAttemptEvent before starting the
+/// connect sequence anyway, for readers that don't send one.
+pub const CONNECTION_EVENT_WAIT_MILLISECONDS: u64 = 2000;
+/// Times a connect step is retried after the reader reports it failed.
+pub const MAX_STEP_ATTEMPTS: u16 = 5;
+/// Seconds without a keepalive before the connection counts as lost.
+pub const KEEPALIVE_TIMEOUT_SECONDS: u64 = 5;
+/// The ROSpec portal adds to the reader.
+pub const ROSPEC_ID: u32 = 100;
+/// A tag that arrives this much later than the reader saw it (microseconds) was
+/// held by the reader while portal was disconnected.
+pub const HELD_READ_THRESHOLD_MICROSECONDS: u128 = 2_000_000;
 
+#[derive(Debug)]
 struct ReadData {
     tags: Vec<TagData>,
     antenna_data: bool,
     antennas: [u8;MAX_ANTENNAS],
     last_ka_received_at: u64,
-    status_messages: Vec<(u16, bool)>
+    /// (message type, message id, success) for each response read.
+    status_messages: Vec<(u16, u32, bool)>,
+    events: Vec<parse::ReaderEvents>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn now_micros() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0)
+}
+
+/// True unless the reader is stopping or has stopped, when losing the connection
+/// is expected and shouldn't bring it back.
+fn may_reconnect(status: &Arc<Mutex<ReaderStatus>>) -> bool {
+    match status.lock() {
+        Ok(stat) => !matches!(*stat, ReaderStatus::Disconnected | ReaderStatus::StoppingDisableRospec | ReaderStatus::StoppingDeleteRospec),
+        Err(_) => true,
+    }
+}
+
+fn set_status(status: &Arc<Mutex<ReaderStatus>>, new_status: ReaderStatus) {
+    if let Ok(mut stat) = status.lock() {
+        *stat = new_status;
+    }
 }
 
 pub fn connect(
@@ -61,30 +110,30 @@ pub fn connect(
             return Err("error parsing reader ip address")
         }
     };
-    let res = TcpStream::connect_timeout(&SocketAddr::new(ip_addr, reader.port), Duration::from_millis(STREAM_TIMOUT_MILLISECONDS));
+    let res = TcpStream::connect_timeout(&SocketAddr::new(ip_addr, reader.port), Duration::from_millis(CONNECT_TIMEOUT_MILLISECONDS));
     match res {
         Err(_) => {
             sound.notify_custom(SoundType::Disconnected);
             return Err("unable to connect")
         },
-        Ok(mut tcp_stream) => {
+        Ok(tcp_stream) => {
             match tcp_stream.set_read_timeout(Some(Duration::from_millis(STREAM_TIMOUT_MILLISECONDS))) {
                 Ok(_) => {},
                 Err(e) => println!("unexpected error setting read timeout on tcp stream: {e}")
             }
-            match tcp_stream.set_write_timeout(Some(Duration::from_millis(STREAM_TIMOUT_MILLISECONDS))) {
+            match tcp_stream.set_write_timeout(Some(Duration::from_millis(WRITE_TIMEOUT_MILLISECONDS))) {
                 Ok(_) => {},
                 Err(e) => println!("unexpected error setting write timeout on tcp stream: {e}")
             }
-            // Set reader status to Initial connection state.
+            // Set reader status to Initial connection state. The first request goes
+            // out once the reader says it accepted the connection.
             if let Ok(mut con) = reader.status.lock() {
                 *con = ReaderStatus::ConnectingKeepalive;
             }
-            // try to send connection messages
-            match send_set_keepalive(&mut tcp_stream, &reader.msg_id) {
-                Ok(_) => println!("Connection process started on reader {}.", reader.nickname()),
-                Err(e) => return Err(e),
-            };
+            if let Ok(mut retries) = reader.status_retries.lock() {
+                *retries = 0;
+            }
+            println!("Connection process started on reader {}.", reader.nickname());
             // copy tcp stream into the mutex
             reader.socket = match tcp_stream.try_clone() {
                 Ok(stream) => sync::Mutex::new(Some(stream)),
@@ -111,24 +160,26 @@ pub fn connect(
             let t_control_sockets = reader.control_sockets.clone();
             let t_readers = reader.readers.clone();
             let t_read_repeaters = reader.read_repeaters.clone();
-            let t_reconnector = reconnector.clone();
+            let mut t_reconnector = reconnector.clone();
             let t_uploader = reader.uploader.clone();
 
             let output = thread::spawn(move|| {
                 let buf: &mut [u8; BUFFER_SIZE] = &mut [0; BUFFER_SIZE];
-                let leftover_buffer: &mut [u8; BUFFER_SIZE] = &mut [0; BUFFER_SIZE];
-                let leftover_num: &mut usize = &mut 0;
-                match t_stream.set_read_timeout(Some(Duration::from_millis(STREAM_TIMOUT_MILLISECONDS))) {
-                    Ok(_) => (),
-                    Err(e) => {
-                        println!("Error setting read timeout. {e}")
-                    }
-                }
+                // Bytes of a message that hasn't fully arrived yet.
+                let mut pending: Vec<u8> = Vec::new();
                 let mut read_map: HashMap<u128, (u128, TagData)> = HashMap::new();
                 let mut count: usize = 0;
-                let mut last_ka_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+                let mut last_ka_received_at = now_secs();
                 let mut reconnect = false;
                 let mut unsaved_reads: Vec<read::Read> = Vec::new();
+                // Failed attempts at the current connect step.
+                let mut attempt: u16 = 0;
+                // Id of the request the current connect step is waiting on.
+                let mut expected_id: Option<u32> = None;
+                let mut awaiting_connection = true;
+                let connected_at = Instant::now();
+                // Portal time minus reader time, in microseconds.
+                let mut clock_offset: Option<i128> = None;
                 loop {
                     /*
                         Start of reading loop
@@ -139,503 +190,64 @@ pub fn connect(
                             break;
                         };
                     }
+                    if awaiting_connection && connected_at.elapsed() >= Duration::from_millis(CONNECTION_EVENT_WAIT_MILLISECONDS) {
+                        awaiting_connection = false;
+                        println!("No connection event from reader {t_reader_name}. Starting the connection process anyway.");
+                        start_sequence(&t_reader_status, &mut t_stream, &msg_id, &mut expected_id);
+                    }
                     let mut starting_status = ReaderStatus::Unknown;
                     if let Ok(stat) = t_reader_status.lock()  {
                         starting_status = stat.clone();
                     }
-                    match read(&mut t_stream, buf, leftover_buffer, leftover_num, last_ka_received_at) {
+                    match read(&mut t_stream, buf, &mut pending, last_ka_received_at) {
                         Ok(data) => {
-                            // process any status messages
-                            if data.status_messages.len() > 0 {
-                                let mut attempt = 0;
-                                if let Ok(att) = t_reader_status_retries.lock() {
-                                    attempt = *att;
+                            // Events first: the reader accepting the connection comes before anything else.
+                            let mut closed = false;
+                            for event in &data.events {
+                                if let Some(utc) = event.utc {
+                                    clock_offset = Some(now_micros() as i128 - utc as i128);
                                 }
-                                for (msg_kind, success) in data.status_messages {
-                                    match msg_kind {
-                                        // SET_READER_CONFIG_RESPONSE is the proper response for:
-                                        // SetKeepalive (step 1)
-                                        // SetNoFilter (step 3)
-                                        // SetReaderConfig (step 4)
-                                        // EnableEventsAndReports (step 5)
-                                        llrp::message_types::SET_READER_CONFIG_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingKeepalive => {
-                                                            *stat = ReaderStatus::ConnectingPurgeTags;
-                                                            match send_purge_tags(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Purge Tags request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending purge tags message: {e}")
-                                                                },
-                                                            }
-                                                        },
-                                                        ReaderStatus::ConnectingSetNoFilter => {
-                                                            *stat = ReaderStatus::ConnectingSetReaderConfig;
-                                                            match send_set_reader_config(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Set Reader Config request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending set reader config message: {e}")
-                                                                },
-                                                            }
-                                                        },
-                                                        ReaderStatus::ConnectingSetReaderConfig => {
-                                                            *stat = ReaderStatus::ConnectingDeleteAccessSpec;
-                                                            // ENABLE_EVENTS_AND_REPORTS and GET_READER_CONFIG fail to report success from the reader
-                                                            match send_enable_events_and_reports(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Send Enable Events and Reports request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending enable events and reports message: {e}")
-                                                                },
-                                                            }
-                                                            match send_get_reader_config(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Get Reader Config request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending get reader config message: {e}")
-                                                                },
-                                                            }
-                                                            match send_delete_access_spec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Delete Access Spec request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending delete access spec message: {e}")
-                                                                },
-                                                            }
-                                                        },
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing SET_READER_CONFIG_RESPONSE")
-                                                        },
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingKeepalive => {
-                                                                match send_set_keepalive(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Set Keepalive request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending set keepalive message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            ReaderStatus::ConnectingSetNoFilter => {
-                                                                match send_set_no_filter(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Set No Filter request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending set no filter message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            ReaderStatus::ConnectingSetReaderConfig => {
-                                                                match send_set_reader_config(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Set Reader Config request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending set reader config message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing SET_READER_CONFIG_RESPONSE")
-                                                            },
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // CUSTOM_MESSAGE is the proper response for:
-                                        // PurgeTags (step 2)
-                                        llrp::message_types::CUSTOM_MESSAGE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingPurgeTags => {
-                                                            *stat = ReaderStatus::ConnectingSetNoFilter;
-                                                            match send_set_no_filter(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Set No Filter request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending set no filter message: {e}")
-                                                                },
-                                                            }
-                                                        },
-                                                        ReaderStatus::Connected => {
-                                                            println!("Successfully purged tags while connected.");
-                                                        },
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing CUSTOM_MESSAGE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingPurgeTags => {
-                                                                match send_purge_tags(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Purge Tags request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending purge tags message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            ReaderStatus::Connected => {
-                                                                println!("Successfully purged tags while connected.");
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing CUSTOM_MESSAGE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // DELETE_ACCESS_SPEC_RESPONSE is the proper response for:
-                                        // DeleteAccessSpec (step 6)
-                                        llrp::message_types::DELETE_ACCESS_SPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingDeleteAccessSpec => {
-                                                            *stat = ReaderStatus::ConnectingDeleteRospec;
-                                                            match send_delete_rospec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Delete Rospec request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending delete rospec message: {e}")
-                                                                },
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing DELETE_ACCESS_SPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingDeleteRospec => {
-                                                                match send_delete_access_spec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Delete Access Spec request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending delete access spec message: {e}")
-                                                                    },
-                                                                }
-                                                            }
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing DELETE_ACCESS_SPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // DISABLE_ROSPEC_RESPONSE is the proper response for:
-                                        // DisableRospec (step 1 of stopping)
-                                        llrp::message_types::DISABLE_ROSPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::StoppingDisableRospec => {
-                                                            *stat = ReaderStatus::StoppingDeleteRospec;
-                                                            match send_delete_rospec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Delete Rospec request on disconnect sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending delete rospec message: {e}")
-                                                                },
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing DISABLE_ROSPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::StoppingDisableRospec => {
-                                                                *stat = ReaderStatus::StoppingDeleteRospec;
-                                                                match send_delete_rospec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Delete Rospec request on disconnect sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending delete rospec message: {e}")
-                                                                    },
-                                                                }
-                                                            }
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing DISABLE_ROSPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // DELETE_ROSPEC_RESPONSE is the proper response for:
-                                        // DeleteRospec (step 7, step 2 of stopping)
-                                        llrp::message_types::DELETE_ROSPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingDeleteRospec => {
-                                                            *stat = ReaderStatus::ConnectingAddRospec;
-                                                            match send_add_rospec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Add Rospec request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending add rospec message: {e}")
-                                                                },
-                                                            }
-                                                        },
-                                                        ReaderStatus::StoppingDeleteRospec => {
-                                                            *stat = ReaderStatus::Disconnected;
-                                                            println!("-- Reader successfully disconnected.");
-                                                            break;
-                                                        },
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing DELETE_ROSPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingAddRospec => {
-                                                                match send_delete_rospec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Delete Rospec request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending delete rospec message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            ReaderStatus::StoppingDeleteRospec => {
-                                                                *stat = ReaderStatus::Disconnected;
-                                                                println!("-- Reader successfully disconnected.");
-                                                                break;
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing DELETE_ROSPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // ADD_ROSPEC_RESPONSE is the proper response for:
-                                        // AddRospec (step 8)
-                                        llrp::message_types::ADD_ROSPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingAddRospec => {
-                                                            *stat = ReaderStatus::ConnectingEnableRospec;
-                                                            match send_enable_rospec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Enable Rospec request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending enable rospec message: {e}")
-                                                                },
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing ADD_ROSPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingAddRospec => {
-                                                                match send_add_rospec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Add Rospec request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending add rospec message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing ADD_ROSPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // ENABLE_ROSPEC_RESPONSE is the proper response for:
-                                        // EnableRospec (step 9)
-                                        llrp::message_types::ENABLE_ROSPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingEnableRospec => {
-                                                            *stat = ReaderStatus::ConnectingStartRospec;
-                                                            match send_start_rospec(&mut t_stream, &msg_id) {
-                                                                Ok(_) => {
-                                                                    println!("-- Start Rospec request on connection sent.")
-                                                                },
-                                                                Err(e) => {
-                                                                    *stat = ReaderStatus::Errored;
-                                                                    eprintln!("error sending start rospec message: {e}")
-                                                                },
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing ENABLE_ROSPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingEnableRospec => {
-                                                                match send_enable_rospec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Enable Rospec request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending enable rospec message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing ENABLE_ROSPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        // START_ROSPEC_RESPONSE is the proper response for:
-                                        // StartRospec (step 10)
-                                        llrp::message_types::START_ROSPEC_RESPONSE => {
-                                            attempt += 1;
-                                            if let Ok(mut stat) = t_reader_status.lock() {
-                                                if success {
-                                                    attempt = 0;
-                                                    match *stat {
-                                                        ReaderStatus::ConnectingStartRospec => {
-                                                            *stat = ReaderStatus::Connected;
-                                                            println!("-- Reader status set to connected.")
-                                                            // inform control sockets of reader connection change?
-                                                        }
-                                                        _ => {
-                                                            *stat = ReaderStatus::Errored;
-                                                            println!("unknown reader status while processing START_ROSPEC_RESPONSE")
-                                                        }
-                                                    }
-                                                } else {
-                                                    if attempt > 5 {
-                                                        *stat = ReaderStatus::Errored;
-                                                    } else {
-                                                        match *stat {
-                                                            ReaderStatus::ConnectingStartRospec => {
-                                                                match send_start_rospec(&mut t_stream, &msg_id) {
-                                                                    Ok(_) => {
-                                                                        println!("-- Start Rospec request on connection sent.")
-                                                                    },
-                                                                    Err(e) => {
-                                                                        *stat = ReaderStatus::Errored;
-                                                                        eprintln!("error sending start rospec message: {e}")
-                                                                    },
-                                                                }
-                                                            },
-                                                            _ => {
-                                                                *stat = ReaderStatus::Errored;
-                                                                println!("unknown reader status while processing START_ROSPEC_RESPONSE")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        _ => {
-                                            println!("Error, unknown status message processed.");
+                                if let Some(code) = event.connection_attempt {
+                                    if code == 0 {
+                                        if awaiting_connection {
+                                            awaiting_connection = false;
+                                            start_sequence(&t_reader_status, &mut t_stream, &msg_id, &mut expected_id);
+                                        }
+                                    } else {
+                                        println!("Reader {t_reader_name} refused the connection: {}.", parse::connection_attempt_name(code));
+                                        set_status(&t_reader_status, ReaderStatus::Errored);
+                                    }
+                                }
+                                if event.connection_closed {
+                                    println!("Reader {t_reader_name} is closing the connection.");
+                                    closed = true;
+                                }
+                                if event.rospec_ended == Some(ROSPEC_ID) {
+                                    if let Ok(mut stat) = t_reader_status.lock() {
+                                        if *stat == ReaderStatus::Connected {
+                                            println!("Reader {t_reader_name} stopped reading on its own. Reconnecting.");
+                                            *stat = ReaderStatus::Errored;
                                         }
                                     }
                                 }
+                                if let Some(message) = &event.exception {
+                                    println!("Reader {t_reader_name} reported an exception: {message}");
+                                }
+                                if let Some(percent) = event.buffer_warning {
+                                    println!("Reader {t_reader_name} report buffer is {percent}% full.");
+                                }
+                                if event.buffer_overflow {
+                                    println!("Reader {t_reader_name} report buffer overflowed. Some reads were lost.");
+                                }
+                            }
+                            // process any status messages
+                            for (msg_kind, id, success) in data.status_messages {
+                                if let Ok(mut stat) = t_reader_status.lock() {
+                                    on_response(&mut stat, msg_kind, id, success, &mut attempt, &mut expected_id, &mut t_stream, &msg_id);
+                                }
+                            }
+                            if let Ok(mut retries) = t_reader_status_retries.lock() {
+                                *retries = attempt;
                             }
                             // process tags if we were told there were some
                             if data.tags.len() > 0 {
@@ -645,6 +257,13 @@ pub fn connect(
                                     ignore = control.beep_ignore;
                                 }
                                 let mut tags = data.tags;
+                                // Tags arriving before reading has started were held by the reader.
+                                if let Some(offset) = clock_offset {
+                                    let connecting = t_reader_status.lock().map(|s| *s != ReaderStatus::Connected).unwrap_or(false);
+                                    if connecting {
+                                        parse::restamp_held_reads(&mut tags, offset, HELD_READ_THRESHOLD_MICROSECONDS);
+                                    }
+                                }
                                 t_sound.notify_tags(&tags, ignore);
                                 match process_tags(&mut read_map, &mut tags, &mut unsaved_reads, &t_control, &t_read_saver, t_reader_name.as_str()) {
                                     Ok(new_reads) => {
@@ -668,7 +287,7 @@ pub fn connect(
                             if data.antenna_data {
                                 let mut updated = false;
                                 if let Ok(mut ant) = t_antennas.lock() {
-                                    for ix in 0..16 {
+                                    for ix in 0..MAX_ANTENNAS {
                                         if data.antennas[ix] != ANTENNA_STATUS_NONE {
                                             // The layout for antenna placement on our custom made boxes
                                             // makes the antenna numbers we see not correspond to the numbers
@@ -678,7 +297,7 @@ pub fn connect(
                                             if let Ok(env) = env::var(ZEBRA_SHIFT) {
                                                 if env.len() > 0 {
                                                     match ix {
-                                                        0 | 2 | 4 | 6 => { 
+                                                        0 | 2 | 4 | 6 => {
                                                             ix_shift = (ix / 2) + 4; // 1 => 5, 3 => 6, 5 => 7, 7 => 8
                                                         },
                                                         1 | 3 | 5 | 7 => {                  // Our layout for our system me
@@ -706,23 +325,23 @@ pub fn connect(
                             if last_ka_received_at < data.last_ka_received_at {
                                 last_ka_received_at = data.last_ka_received_at
                             }
-                            let right_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-                            if right_now - 5 > last_ka_received_at {
-                                println!("no keep alive message received in the last 5 seconds");
-                                if let Ok(stat) = t_reader_status.lock() {
-                                    if *stat != ReaderStatus::Disconnected && *stat != ReaderStatus::StoppingDeleteRospec && *stat != ReaderStatus::StoppingDisableRospec {
-                                        reconnect = true;
-                                    }
-                                }
+                            if closed {
+                                reconnect = may_reconnect(&t_reader_status);
+                                let date_time: DateTime<Local> = SystemTime::now().into();
+                                notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+                                break;
+                            }
+                            if now_secs().saturating_sub(KEEPALIVE_TIMEOUT_SECONDS) > last_ka_received_at {
+                                println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
+                                reconnect = may_reconnect(&t_reader_status);
                                 break;
                             }
                         },
                         Err(e) => {
-                            *leftover_num = 0;
                             match e.kind() {
-                                ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => {
-                                    println!("connection aborted/reset");
-                                    reconnect = true;
+                                ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::InvalidData => {
+                                    println!("connection to reader {t_reader_name} lost: {e}");
+                                    reconnect = may_reconnect(&t_reader_status);
                                     let date_time: DateTime<Local> = SystemTime::now().into();
                                     notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
                                     break;
@@ -746,10 +365,9 @@ pub fn connect(
                                         },
                                         Err(e) => println!("Error processing tags. {e}"),
                                     }
-                                    let right_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-                                    if right_now - 5 > last_ka_received_at {
-                                        println!("no keep alive message received in the last 5 seconds");
-                                        reconnect = true;
+                                    if now_secs().saturating_sub(KEEPALIVE_TIMEOUT_SECONDS) > last_ka_received_at {
+                                        println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
+                                        reconnect = may_reconnect(&t_reader_status);
                                         let date_time: DateTime<Local> = SystemTime::now().into();
                                         notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
                                         break;
@@ -760,7 +378,7 @@ pub fn connect(
                         }
                     }
                     if count > TAG_LIMIT {
-                        match send_purge_tags(&mut t_stream, &msg_id) {
+                        match send_message(&mut t_stream, &msg_id, |id| requests::purge_tags(id).to_vec()) {
                             Ok(_) => {
                                 count = 0;
                             },
@@ -788,6 +406,10 @@ pub fn connect(
                         }
                     }
                     if send_reader_list {
+                        // Reading again, so a later drop gets every reconnect attempt.
+                        if let Some(rec) = t_reconnector.as_mut() {
+                            rec.reset_attempts();
+                        }
                         if let Ok(u_readers) = t_readers.lock() {
                             for (_, sock) in crate::control::client::connected(&t_control_sockets) {
                                 println!("Sending reader list!");
@@ -800,7 +422,7 @@ pub fn connect(
                      */
                 }
                 stop(&mut t_stream, &t_reader_status, &t_reader_name, &msg_id);
-                finalize(&mut t_stream, &msg_id, &t_reader_status, last_ka_received_at);
+                finalize(&mut t_stream, &msg_id, last_ka_received_at);
                 save_reads(&mut read_map, &t_control, &t_sqlite, t_reader_name.as_str());
                 if let Ok(mut db) = t_sqlite.lock() {
                     match db.save_reads(&unsaved_reads) {
@@ -833,89 +455,233 @@ pub fn connect(
     }
 }
 
-fn send_delete_access_spec(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
+/// Takes the next message id.
+fn next_id(msg_id: &Arc<sync::Mutex<u32>>) -> u32 {
+    match msg_id.lock() {
         Ok(mut id) => {
-            *id += 1;
-            *id - 1
+            let out = *id;
+            *id = id.wrapping_add(1);
+            out
         },
         Err(_) => 0,
-    };
-    // delete all access spec
-    let buf = requests::delete_access_spec(&local_id, &0);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
     }
-    return Ok(())
 }
 
-fn send_delete_rospec(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // delete all rospec
-    let buf = requests::delete_rospec(&local_id, &0);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
+/// Sends the message `build` makes with the next message id. Returns that id.
+fn send_message(
+    tcp_stream: &mut TcpStream,
+    msg_id: &Arc<sync::Mutex<u32>>,
+    build: impl FnOnce(&u32) -> Vec<u8>,
+) -> Result<u32, &'static str> {
+    let id = next_id(msg_id);
+    match tcp_stream.write_all(&build(&id)) {
+        Ok(_) => Ok(id),
+        Err(_) => Err("unable to write to stream"),
     }
-    return Ok(())
 }
 
-fn send_add_rospec(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // add rospec
-    let buf = requests::add_rospec(&local_id, &100);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
+/// The response each connect or stop step waits for.
+fn expected_response(status: &ReaderStatus) -> Option<u16> {
+    match status {
+        ReaderStatus::ConnectingKeepalive |
+        ReaderStatus::ConnectingSetNoFilter |
+        ReaderStatus::ConnectingSetReaderConfig => Some(message_types::SET_READER_CONFIG_RESPONSE),
+        ReaderStatus::ConnectingPurgeTags => Some(message_types::CUSTOM_MESSAGE),
+        ReaderStatus::ConnectingDeleteAccessSpec => Some(message_types::DELETE_ACCESS_SPEC_RESPONSE),
+        ReaderStatus::ConnectingDeleteRospec |
+        ReaderStatus::StoppingDeleteRospec => Some(message_types::DELETE_ROSPEC_RESPONSE),
+        ReaderStatus::ConnectingAddRospec => Some(message_types::ADD_ROSPEC_RESPONSE),
+        ReaderStatus::ConnectingEnableRospec => Some(message_types::ENABLE_ROSPEC_RESPONSE),
+        ReaderStatus::ConnectingStartRospec => Some(message_types::START_ROSPEC_RESPONSE),
+        ReaderStatus::StoppingDisableRospec => Some(message_types::DISABLE_ROSPEC_RESPONSE),
+        _ => None,
     }
-    return Ok(())
 }
 
-fn send_enable_rospec(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // enable rospec
-    let buf = requests::enable_rospec(&local_id, &100);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
+/// The step after `status` succeeds.
+fn next_status(status: &ReaderStatus) -> ReaderStatus {
+    match status {
+        ReaderStatus::ConnectingKeepalive => ReaderStatus::ConnectingPurgeTags,
+        ReaderStatus::ConnectingPurgeTags => ReaderStatus::ConnectingSetNoFilter,
+        ReaderStatus::ConnectingSetNoFilter => ReaderStatus::ConnectingSetReaderConfig,
+        ReaderStatus::ConnectingSetReaderConfig => ReaderStatus::ConnectingDeleteAccessSpec,
+        ReaderStatus::ConnectingDeleteAccessSpec => ReaderStatus::ConnectingDeleteRospec,
+        ReaderStatus::ConnectingDeleteRospec => ReaderStatus::ConnectingAddRospec,
+        ReaderStatus::ConnectingAddRospec => ReaderStatus::ConnectingEnableRospec,
+        ReaderStatus::ConnectingEnableRospec => ReaderStatus::ConnectingStartRospec,
+        ReaderStatus::ConnectingStartRospec => ReaderStatus::Connected,
+        ReaderStatus::StoppingDisableRospec => ReaderStatus::StoppingDeleteRospec,
+        ReaderStatus::StoppingDeleteRospec => ReaderStatus::Disconnected,
+        other => other.clone(),
     }
-    return Ok(())
 }
 
-fn send_start_rospec(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
+fn is_connecting(status: &ReaderStatus) -> bool {
+    matches!(status,
+        ReaderStatus::ConnectingKeepalive |
+        ReaderStatus::ConnectingPurgeTags |
+        ReaderStatus::ConnectingSetNoFilter |
+        ReaderStatus::ConnectingSetReaderConfig |
+        ReaderStatus::ConnectingEnableEventsAndReports |
+        ReaderStatus::ConnectingGetReaderConfig |
+        ReaderStatus::ConnectingDeleteAccessSpec |
+        ReaderStatus::ConnectingDeleteRospec |
+        ReaderStatus::ConnectingAddRospec |
+        ReaderStatus::ConnectingEnableRospec |
+        ReaderStatus::ConnectingStartRospec)
+}
+
+/// Sends the request for the step `status` is on. Returns its message id, or None
+/// for a status that has no request.
+fn send_request(status: &ReaderStatus, tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Option<Result<u32, &'static str>> {
+    let result = match status {
+        ReaderStatus::ConnectingKeepalive => send_message(tcp_stream, msg_id, |id| requests::set_keepalive(id).to_vec()),
+        ReaderStatus::ConnectingPurgeTags => send_message(tcp_stream, msg_id, |id| requests::purge_tags(id).to_vec()),
+        ReaderStatus::ConnectingSetNoFilter => send_message(tcp_stream, msg_id, |id| requests::set_no_filter(id).to_vec()),
+        ReaderStatus::ConnectingSetReaderConfig => send_message(tcp_stream, msg_id, |id| requests::set_reader_config(id).to_vec()),
+        // 0 deletes every AccessSpec or ROSpec
+        ReaderStatus::ConnectingDeleteAccessSpec => send_message(tcp_stream, msg_id, |id| requests::delete_access_spec(id, &0).to_vec()),
+        ReaderStatus::ConnectingDeleteRospec |
+        ReaderStatus::StoppingDeleteRospec => send_message(tcp_stream, msg_id, |id| requests::delete_rospec(id, &0).to_vec()),
+        ReaderStatus::ConnectingAddRospec => send_message(tcp_stream, msg_id, |id| requests::add_rospec(id, &ROSPEC_ID).to_vec()),
+        ReaderStatus::ConnectingEnableRospec => send_message(tcp_stream, msg_id, |id| requests::enable_rospec(id, &ROSPEC_ID).to_vec()),
+        ReaderStatus::ConnectingStartRospec => send_message(tcp_stream, msg_id, |id| requests::start_rospec(id, &ROSPEC_ID).to_vec()),
+        ReaderStatus::StoppingDisableRospec => send_message(tcp_stream, msg_id, |id| requests::disable_rospec(id, &0).to_vec()),
+        _ => return None,
     };
-    // start rospec
-    let buf = requests::start_rospec(&local_id, &100);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
+    Some(result)
+}
+
+/// Sends the first connect request, once the reader has accepted the connection.
+fn start_sequence(
+    status: &Arc<Mutex<ReaderStatus>>,
+    tcp_stream: &mut TcpStream,
+    msg_id: &Arc<sync::Mutex<u32>>,
+    expected_id: &mut Option<u32>,
+) {
+    if let Ok(mut stat) = status.lock() {
+        if *stat != ReaderStatus::ConnectingKeepalive {
+            return;
+        }
+        match send_request(&stat, tcp_stream, msg_id) {
+            Some(Ok(id)) => {
+                *expected_id = Some(id);
+                println!("-- Set Keepalive request on connection sent.");
+            },
+            _ => {
+                *stat = ReaderStatus::Errored;
+                eprintln!("error sending set keepalive message");
+            },
+        }
     }
-    return Ok(())
+}
+
+/// Moves to the next connect or stop step and sends its request.
+fn advance(
+    status: &mut ReaderStatus,
+    expected_id: &mut Option<u32>,
+    tcp_stream: &mut TcpStream,
+    msg_id: &Arc<sync::Mutex<u32>>,
+) {
+    let next = next_status(status);
+    *status = next;
+    *expected_id = None;
+    if *status == ReaderStatus::ConnectingDeleteAccessSpec {
+        // Neither of these is answered with a status of its own. Reports held while
+        // portal was away start arriving after ENABLE_EVENTS_AND_REPORTS.
+        if send_message(tcp_stream, msg_id, |id| requests::enable_events_and_reports(id).to_vec()).is_err()
+            || send_message(tcp_stream, msg_id, |id| requests::get_reader_config(id, &0, &2, &0, &0).to_vec()).is_err()
+        {
+            *status = ReaderStatus::Errored;
+            eprintln!("error sending enable events and reports or get reader config message");
+            return;
+        }
+    }
+    match *status {
+        ReaderStatus::Connected => println!("-- Reader status set to connected."),
+        ReaderStatus::Disconnected => println!("-- Reader successfully disconnected."),
+        _ => match send_request(status, tcp_stream, msg_id) {
+            Some(Ok(id)) => {
+                *expected_id = Some(id);
+                println!("-- {:?} request sent.", status);
+            },
+            Some(Err(e)) => {
+                eprintln!("error sending {:?} message: {e}", status);
+                *status = ReaderStatus::Errored;
+            },
+            None => {},
+        },
+    }
+}
+
+/// Handles a response to one of the connect or stop requests. Responses that
+/// aren't for the current step, or (while connecting) are for an earlier request,
+/// are ignored.
+fn on_response(
+    status: &mut ReaderStatus,
+    kind: u16,
+    id: u32,
+    success: bool,
+    attempt: &mut u16,
+    expected_id: &mut Option<u32>,
+    tcp_stream: &mut TcpStream,
+    msg_id: &Arc<sync::Mutex<u32>>,
+) {
+    let name = get_message_name(kind).unwrap_or("UNKNOWN");
+    let Some(wanted) = expected_response(status) else {
+        if kind == message_types::CUSTOM_MESSAGE && *status == ReaderStatus::Connected {
+            if success {
+                println!("Successfully purged tags while connected.");
+            } else {
+                println!("Unable to purge tags while connected.");
+            }
+        }
+        return;
+    };
+    if kind != wanted {
+        println!("Ignoring {name} while {:?}.", status);
+        return;
+    }
+    if is_connecting(status) {
+        if let Some(expected) = *expected_id {
+            if id != expected {
+                println!("Ignoring {name} for an earlier request ({id}, waiting on {expected}).");
+                return;
+            }
+        }
+    }
+    if !success {
+        match status {
+            // Deleting every AccessSpec or ROSpec fails on some readers when there
+            // are none. If one couldn't be deleted, adding ours fails and is retried.
+            ReaderStatus::ConnectingDeleteAccessSpec | ReaderStatus::ConnectingDeleteRospec => {
+                println!("-- {name} reported nothing to delete. Carrying on.");
+            },
+            // Stopping carries on regardless.
+            ReaderStatus::StoppingDisableRospec | ReaderStatus::StoppingDeleteRospec => {},
+            _ => {
+                *attempt += 1;
+                if *attempt > MAX_STEP_ATTEMPTS {
+                    println!("{name} failed {} times. Giving up.", *attempt);
+                    *status = ReaderStatus::Errored;
+                    return;
+                }
+                match send_request(status, tcp_stream, msg_id) {
+                    Some(Ok(id)) => {
+                        *expected_id = Some(id);
+                        println!("-- Retrying {:?} (attempt {}).", status, *attempt + 1);
+                    },
+                    _ => {
+                        eprintln!("error resending {:?} message", status);
+                        *status = ReaderStatus::Errored;
+                    },
+                }
+                return;
+            },
+        }
+    }
+    *attempt = 0;
+    advance(status, expected_id, tcp_stream, msg_id);
 }
 
 pub fn stop_reader(reader: &mut super::Reader) -> Result<(), &'static str> {
@@ -952,6 +718,8 @@ pub fn stop_reader(reader: &mut super::Reader) -> Result<(), &'static str> {
     }
 }
 
+/// Stops the ROSpec as the reading thread ends, unless the reader is already
+/// stopped.
 fn stop(
     socket: &mut TcpStream,
     status: &Arc<Mutex<ReaderStatus>>,
@@ -964,11 +732,7 @@ fn stop(
         }
         *r = ReaderStatus::StoppingDisableRospec;
     }
-    let mut msg_id = 0;
-    if let Ok(id) = msg_mtx.lock() {
-        msg_id = *id+1;
-    }
-    match stop_reading(socket, msg_id) {
+    match stop_reading(socket, next_id(msg_mtx)) {
         Ok(_) => println!("No longer reading from reader {}", nickname),
         Err(_) => (),
     }
@@ -1180,37 +944,22 @@ fn stop_reading(t_stream: &mut TcpStream, msg_id: u32) -> Result<(), &'static st
     Ok(())
 }
 
+/// Asks the reader to close the connection and gives it a moment to answer.
 fn finalize(
     t_stream: &mut TcpStream,
     msg_id: &Arc<sync::Mutex<u32>>,
-    status: &Arc<sync::Mutex<ReaderStatus>>,
     last_ka_received_at: u64
 ) {
-    // finalize what we're doing
-    let mut fin_id = match msg_id.lock() {
-        Ok(id) => *id,
-        Err(_) => 0,
-    };
-    if let Ok(r) = status.lock() {
-        if ReaderStatus::Disconnected != *r && ReaderStatus::Errored != *r {
-            match stop_reading(t_stream, fin_id) {
-                Ok(_) => (),
-                Err(e) => println!("Error trying to stop reading. {e}"),
-            };
-            fin_id = fin_id + 2;
-        }
-    }
-    let close = requests::close_connection(&fin_id);
+    let close = requests::close_connection(&next_id(msg_id));
     let buf: &mut [u8; BUFFER_SIZE] = &mut [0;BUFFER_SIZE];
-    let leftover_buffer: &mut [u8; BUFFER_SIZE] = &mut [0; BUFFER_SIZE];
-    let leftover_num: &mut usize = &mut 0;
+    let mut pending: Vec<u8> = Vec::new();
     match t_stream.write_all(&close) {
         Ok(_) => {
-            match read(t_stream, buf, leftover_buffer, leftover_num, last_ka_received_at) {
+            match read(t_stream, buf, &mut pending, last_ka_received_at) {
                 Ok(_) => (),
                 Err(e) => {
                     match e.kind() {
-                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::TimedOut | ErrorKind::WouldBlock => (),
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::UnexpectedEof => (),
                         _ => println!("Error reading from reader. {e}"),
                     }
                 }
@@ -1224,116 +973,19 @@ fn finalize(
     }
 }
 
-fn send_set_keepalive(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // set reader configuration     - set keepalive
-    let buf = requests::set_keepalive(&local_id);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
+/// Largest LLRP message portal accepts. A longer length means the stream is out
+/// of step, so the connection is dropped and made again.
+pub const MAX_MESSAGE_LENGTH: usize = 4 * 1024 * 1024;
 
-fn send_purge_tags(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // purge tags
-    let buf = requests::purge_tags(&local_id);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
-
-fn send_set_no_filter(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // purge tags
-    let buf = requests::set_no_filter(&local_id);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
-
-fn send_set_reader_config(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // set reader configuration     - normal config
-    let buf = requests::set_reader_config(&local_id);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
-
-fn send_enable_events_and_reports(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // enable events and reports
-    let buf = requests::enable_events_and_reports(&local_id);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
-
-
-fn send_get_reader_config(tcp_stream: &mut TcpStream, msg_id: &Arc<sync::Mutex<u32>>) -> Result<(), &'static str> {
-    let local_id = match msg_id.lock() {
-        Ok(mut id) => {
-            *id += 1;
-            *id - 1
-        },
-        Err(_) => 0,
-    };
-    // get antenna properties (config == 2)
-    // this will report back information on the antennas
-    // gpi_port and gpo_port values should be ignored in this query
-    let buf = requests::get_reader_config(&local_id, &0, &2, &0, &0);
-    match tcp_stream.write_all(&buf) {
-        Ok(_) => (),
-        Err(_) => return Err("unable to write to stream"),
-    }
-    return Ok(())
-}
-
+/// Reads what the reader has sent and handles every complete message in it.
+/// Bytes of a message that hasn't fully arrived stay in `pending` for the next
+/// call, however many reads it spans, and stay there through read timeouts.
+/// The reader closing the connection is an UnexpectedEof error, and a message
+/// header that can't be right is an InvalidData error.
 fn read(
     tcp_stream: &mut TcpStream,
     buf: &mut [u8;BUFFER_SIZE],
-    leftover_buffer: &mut [u8;BUFFER_SIZE],
-    leftover_num: &mut usize,
+    pending: &mut Vec<u8>,
     last_ka_received_at: u64
 ) -> Result<ReadData, std::io::Error> {
     let mut output = ReadData {
@@ -1342,564 +994,159 @@ fn read(
         antennas: [0;MAX_ANTENNAS],
         last_ka_received_at,
         status_messages: Vec::new(),
+        events: Vec::new(),
     };
-    let mut file: Option<File> = None;
-    if let Ok(file_path) = env::var(WRITEABLE_FILE_PATH) {
-        file = Some(OpenOptions::new().append(true).create(true).open(file_path).unwrap());
+    let num = tcp_stream.read(buf)?;
+    if num == 0 {
+        return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "reader closed the connection"))
     }
-    let numread = tcp_stream.read(buf);
-    match numread {
-        Ok(num) => {
-            let mut cur_ix = 0;
-            // process leftovers
-            if *leftover_num > 0 {
-                if *leftover_num < 4 {
-                    let mut copy_amount = 4;
-                    if num < 4 {
-                        copy_amount = num
-                    }
-                    leftover_buffer[*leftover_num..(*leftover_num+copy_amount)].copy_from_slice(&buf[..copy_amount])
-                }
-                if let Ok(leftover_type) = llrp::bit_masks::get_msg_type(leftover_buffer) {
-                    cur_ix = (leftover_type.length as usize) - *leftover_num;
-                    // only copy over bytes if they'll fit in the buffer, otherwise ignore the leftover data
-                    if (*leftover_num + cur_ix) <= BUFFER_SIZE && cur_ix <= num {
-                        leftover_buffer[*leftover_num..(*leftover_num+cur_ix)].copy_from_slice(&buf[..cur_ix]);
-                        let max_ix = leftover_type.length as usize;
-                        match leftover_type.kind {
-                            llrp::message_types::KEEPALIVE => {
-                                let local_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-                                if local_received_at > output.last_ka_received_at {
-                                    output.last_ka_received_at = local_received_at
-                                }
-                                let response = requests::keepalive_ack(&leftover_type.id);
-                                match tcp_stream.write_all(&response) {
-                                    Ok(_) => (),
-                                    Err(e) => {
-                                        if e.kind() != ErrorKind::BrokenPipe {
-                                            eprintln!("Error responding to keepalive. {e}")
-                                        }
-                                    },
-                                }
-                            },
-                            llrp::message_types::RO_ACCESS_REPORT => {
-                                match process_tag_read(leftover_buffer, 10, &max_ix) {
-                                    Ok(opt_tag) => match opt_tag {
-                                        Some(tag) => {
-                                            output.tags.push(tag);
-                                        },
-                                        None => (),
-                                    },
-                                    Err(_) => (),
-                                };
-                            },
-                            llrp::message_types::GET_READER_CONFIG_RESPONSE => {
-                                match process_reader_config(leftover_buffer, 10, &max_ix) {
-                                    Ok(antennas) => {
-                                        if let Some(ant) = antennas {
-                                            output.antennas = ant;
-                                            output.antenna_data = true;
-                                        };
-                                    },
-                                    Err(_) => (),
-                                }
-                            }
-                            llrp::message_types::READER_EVENT_NOTIFICATION => {
-                                match process_reader_event_notification(leftover_buffer, 10, &max_ix) {
-                                    Ok(antenna) => {
-                                        if let Some(ant) = antenna {
-                                            output.antennas[ant.0] = ant.1;
-                                            output.antenna_data = true;
-                                        }
-                                    },
-                                    Err(_) => (),
-                                }
-                            }, // Processing of initialization and shutdown commands.
-                            llrp::message_types::ADD_ROSPEC_RESPONSE |
-                            llrp::message_types::ENABLE_ROSPEC_RESPONSE |
-                            llrp::message_types::START_ROSPEC_RESPONSE |
-                            llrp::message_types::STOP_ROSPEC_RESPONSE |
-                            llrp::message_types::DISABLE_ROSPEC_RESPONSE |
-                            llrp::message_types::DELETE_ROSPEC_RESPONSE |
-                            llrp::message_types::DELETE_ACCESS_SPEC_RESPONSE |
-                            llrp::message_types::SET_READER_CONFIG_RESPONSE => {
-                                let (success, response_message) = match process_llrp_status_parameter(leftover_buffer, 10, &max_ix)
-                                {
-                                    Ok(resp) => match resp {
-                                        Some(msg) => (false, msg),
-                                        None => (true, "success".to_string()),
-                                    },
-                                    Err(msg) => (false, msg.to_string()),
-                                };
-                                output.status_messages.push((leftover_type.kind, success));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "{} - {response_message}", message_types::get_message_name(leftover_type.kind).unwrap()) {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                            llrp::message_types::CUSTOM_MESSAGE => {
-                                let (success, message_name, response_message) = match process_custom_message(leftover_buffer, 10, &max_ix) {
-                                    Ok(resp) => match resp {
-                                        Some(msg_info) => match msg_info {
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_PURGE_TAGS_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_FIRMWARE_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_CONFIG_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_GET_RADIO_UPDATE_STATUS_RESPONSE) => {
-                                                match process_llrp_status_parameter(buf, cur_ix + 15, &max_ix) {
-                                                    Ok(sub_resp) => {
-                                                        match sub_resp {
-                                                            Some(msg) => (false, get_llrp_custom_message_name(msg_info.0, msg_info.1), msg),
-                                                            None => (true, get_llrp_custom_message_name(msg_info.0, msg_info.1), "success".to_string()),
-                                                        }
-                                                    },
-                                                    Err(msg) => (false, get_llrp_custom_message_name(msg_info.0, msg_info.1), msg.to_string()),
-                                                }
-                                            },
-                                            _ => (false, "UNKNOWN CUSTOM MESSAGE", "unknown vendor/message type".to_string()),
-                                        },
-                                        None => (false, "UNKNOWN CUSTOM MESSAGE", "no information returned".to_string()),
-                                    },
-                                    Err(msg) => (false, "UNKNOWN CUSTOM MESSAGE", msg.to_string()),
-                                };
-                                output.status_messages.push((leftover_type.kind, success));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "{message_name} - {response_message}") {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                            found_type => {
-                                //println!("Message Type Found! V: {} - {:?}", leftover_type.version, get_message_name(found_type));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "Message Type Found! V: {} - {:?}", leftover_type.version, get_message_name(found_type)) {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            *leftover_num = 0;
-            // message could contain multiple messages, so process them all
-            while cur_ix < num {
-                let msg_type = llrp::bit_masks::get_msg_type(&buf[cur_ix..(cur_ix + 10)]);
-                match msg_type {
-                    Ok(info) => {
-                        let max_ix = cur_ix + info.length as usize;
-                        // check if we don't have a full message
-                        if max_ix > num {
-                            //println!("overflow error -- max_ix {max_ix} num {num} length {} kind {} version {}", info.length, info.kind, info.version);\
-                            // copy what we have to the start of the buffer
-                            *leftover_num = num - cur_ix;
-                            leftover_buffer[..*leftover_num].copy_from_slice(&buf[cur_ix..num]);
-                            break;
-                        }
-                        match info.kind {
-                            llrp::message_types::KEEPALIVE => {
-                                let local_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-                                if local_received_at > output.last_ka_received_at {
-                                    output.last_ka_received_at = local_received_at
-                                }
-                                let response = requests::keepalive_ack(&info.id);
-                                match tcp_stream.write_all(&response) {
-                                    Ok(_) => (),
-                                    Err(e) => {
-                                        if e.kind() != ErrorKind::BrokenPipe {
-                                            eprintln!("Error responding to keepalive. {e}")
-                                        }
-                                    },
-                                }
-                            },
-                            llrp::message_types::RO_ACCESS_REPORT => {
-                                match process_tag_read(&buf, cur_ix + 10, &max_ix) {
-                                    Ok(opt_tag) => match opt_tag {
-                                        Some(tag) => {
-                                            output.tags.push(tag);
-                                        },
-                                        None => (),
-                                    },
-                                    Err(_) => (),
-                                };
-                            },
-                            llrp::message_types::GET_READER_CONFIG_RESPONSE => {
-                                match process_reader_config(&buf, cur_ix + 10, &max_ix) {
-                                    Ok(antennas) => {
-                                        if let Some(ant) = antennas {
-                                            output.antennas = ant;
-                                            output.antenna_data = true;
-                                        };
-                                    },
-                                    Err(_) => (),
-                                }
-                            },
-                            llrp::message_types::READER_EVENT_NOTIFICATION => {
-                                match process_reader_event_notification(&buf, cur_ix + 10, &max_ix) {
-                                    Ok(antenna) => {
-                                        if let Some(ant) = antenna {
-                                            output.antennas[ant.0] = ant.1;
-                                            output.antenna_data = true;
-                                        }
-                                    },
-                                    Err(_) => (),
-                                }
-                            }, // Processing of initialization and shutdown commands.
-                            llrp::message_types::ADD_ROSPEC_RESPONSE |
-                            llrp::message_types::ENABLE_ROSPEC_RESPONSE |
-                            llrp::message_types::START_ROSPEC_RESPONSE |
-                            llrp::message_types::STOP_ROSPEC_RESPONSE |
-                            llrp::message_types::DISABLE_ROSPEC_RESPONSE |
-                            llrp::message_types::DELETE_ROSPEC_RESPONSE |
-                            llrp::message_types::DELETE_ACCESS_SPEC_RESPONSE |
-                            llrp::message_types::SET_READER_CONFIG_RESPONSE => {
-                                let (success, response_message) = match process_llrp_status_parameter(&buf, cur_ix + 10, &max_ix) {
-                                    Ok(resp) => match resp {
-                                        Some(msg) => (false, msg),
-                                        None => (true, "success".to_string()),
-                                    },
-                                    Err(msg) => (false, msg.to_string()),
-                                };
-                                output.status_messages.push((info.kind, success));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "{} - {response_message}", message_types::get_message_name(info.kind).unwrap()) {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                            llrp::message_types::CUSTOM_MESSAGE => {
-                                let (success, message_name, response_message) = match process_custom_message(&buf, cur_ix + 10, &max_ix) {
-                                    Ok(resp) => match resp {
-                                        Some(msg_info) => match msg_info {
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_PURGE_TAGS_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_FIRMWARE_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_CONFIG_RESPONSE) |
-                                            (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_GET_RADIO_UPDATE_STATUS_RESPONSE) => {
-                                                match process_llrp_status_parameter(buf, cur_ix + 15, &max_ix) {
-                                                    Ok(sub_resp) => {
-                                                        match sub_resp {
-                                                            Some(msg) => (false, get_llrp_custom_message_name(msg_info.0, msg_info.1), msg),
-                                                            None => (true, get_llrp_custom_message_name(msg_info.0, msg_info.1), "success".to_string()),
-                                                        }
-                                                    },
-                                                    Err(msg) => (false, get_llrp_custom_message_name(msg_info.0, msg_info.1), msg.to_string()),
-                                                }
-                                            },
-                                            _ => (false, "UNKNOWN CUSTOM MESSAGE", "unknown vendor/message type".to_string()),
-                                        },
-                                        None => (false, "UNKNOWN CUSTOM MESSAGE", "no information returned".to_string()),
-                                    },
-                                    Err(msg) => (false, "UNKNOWN CUSTOM MESSAGE", msg.to_string()),
-                                };
-                                output.status_messages.push((info.kind, success));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "{message_name} - {response_message}") {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                            found_type => {
-                                //println!("Message Type Found! V: {} - {:?}", info.version, get_message_name(found_type));
-                                if let Some(ref mut file) = file {
-                                    if let Err(e) = writeln!(file, "Unknown message Type Found! V: {} - {:?}", info.version, get_message_name(found_type)) {
-                                        eprintln!("Couldn't write to file: {}", e);
-                                    }
-                                }
-                            },
-                        }
-                        cur_ix = max_ix;
-                    },
-                    Err(e) => {
-                        return Err(std::io::Error::new(ErrorKind::InvalidData, e))
-                    },
-                }
-            }
+    pending.extend_from_slice(&buf[..num]);
+    let mut file: Option<File> = env::var(WRITEABLE_FILE_PATH).ok()
+        .and_then(|path| OpenOptions::new().append(true).create(true).open(path).ok());
+    let mut start = 0;
+    let result = loop {
+        let rest = &pending[start..];
+        if rest.len() < llrp::bit_masks::MSG_HEADER_LENGTH {
+            break Ok(());
         }
-        Err(e) => {
-            return Err(e);
+        let info = match llrp::bit_masks::get_msg_type(rest) {
+            Ok(info) => info,
+            Err(e) => break Err(e),
+        };
+        let length = info.length as usize;
+        if length > MAX_MESSAGE_LENGTH {
+            break Err("message longer than any portal expects");
+        }
+        if rest.len() < length {
+            // wait for the rest of it
+            break Ok(());
+        }
+        handle_message(&info, &rest[llrp::bit_masks::MSG_HEADER_LENGTH..length], tcp_stream, &mut output, &mut file);
+        start += length;
+    };
+    pending.drain(..start);
+    if let Err(e) = result {
+        pending.clear();
+        return Err(std::io::Error::new(ErrorKind::InvalidData, e));
+    }
+    Ok(output)
+}
+
+fn log_to_file(file: &mut Option<File>, line: &str) {
+    if let Some(f) = file {
+        if let Err(e) = writeln!(f, "{line}") {
+            eprintln!("Couldn't write to file: {}", e);
+        }
+    }
+}
+
+fn handle_message(
+    info: &llrp::bit_masks::MsgTypeInfo,
+    body: &[u8],
+    tcp_stream: &mut TcpStream,
+    output: &mut ReadData,
+    file: &mut Option<File>,
+) {
+    let name = get_message_name(info.kind).unwrap_or("UNKNOWN");
+    match info.kind {
+        message_types::KEEPALIVE => {
+            let local_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if local_received_at > output.last_ka_received_at {
+                output.last_ka_received_at = local_received_at
+            }
+            let response = requests::keepalive_ack(&info.id);
+            if let Err(e) = tcp_stream.write_all(&response) {
+                if e.kind() != ErrorKind::BrokenPipe {
+                    eprintln!("Error responding to keepalive. {e}")
+                }
+            }
+        },
+        message_types::RO_ACCESS_REPORT => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros();
+            let (mut tags, error) = parse::tag_reports(body, now);
+            if let Some(e) = error {
+                println!("Error reading tag report: {e}");
+            }
+            output.tags.append(&mut tags);
+        },
+        message_types::GET_READER_CONFIG_RESPONSE => {
+            match parse::reader_config(body) {
+                Ok(Some(ant)) => {
+                    output.antennas = ant;
+                    output.antenna_data = true;
+                },
+                Ok(None) => {},
+                Err(e) => println!("Error reading reader config: {e}"),
+            }
+        },
+        message_types::READER_EVENT_NOTIFICATION => {
+            match parse::reader_events(body) {
+                Ok(events) => {
+                    for (ix, state) in &events.antennas {
+                        output.antennas[*ix] = *state;
+                        output.antenna_data = true;
+                    }
+                    output.events.push(events);
+                },
+                Err(e) => println!("Error reading reader event: {e}"),
+            }
+        },
+        message_types::ADD_ROSPEC_RESPONSE |
+        message_types::ENABLE_ROSPEC_RESPONSE |
+        message_types::START_ROSPEC_RESPONSE |
+        message_types::STOP_ROSPEC_RESPONSE |
+        message_types::DISABLE_ROSPEC_RESPONSE |
+        message_types::DELETE_ROSPEC_RESPONSE |
+        message_types::DELETE_ACCESS_SPEC_RESPONSE |
+        message_types::SET_READER_CONFIG_RESPONSE => {
+            let (success, response_message) = match parse::llrp_status(body) {
+                Ok(None) => (true, "success".to_string()),
+                Ok(Some(msg)) => (false, msg),
+                Err(msg) => (false, msg.to_string()),
+            };
+            if !success {
+                println!("{name} failed: {response_message}");
+            }
+            output.status_messages.push((info.kind, info.id, success));
+            log_to_file(file, &format!("{name} - {response_message}"));
+        },
+        message_types::CUSTOM_MESSAGE => {
+            match parse::custom_message(body) {
+                Ok((vendor, subtype, rest)) => {
+                    let subtype = subtype as u16;
+                    let message_name = get_llrp_custom_message_name(vendor, subtype);
+                    match (vendor, subtype) {
+                        (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_PURGE_TAGS_RESPONSE) |
+                        (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_FIRMWARE_RESPONSE) |
+                        (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_UPDATE_RADIO_CONFIG_RESPONSE) |
+                        (parameter_types::MOTOROLA_VENDOR_ID, parameter_types::MOTO_GET_RADIO_UPDATE_STATUS_RESPONSE) => {
+                            let (success, response_message) = match parse::llrp_status(rest) {
+                                Ok(None) => (true, "success".to_string()),
+                                Ok(Some(msg)) => (false, msg),
+                                Err(msg) => (false, msg.to_string()),
+                            };
+                            output.status_messages.push((info.kind, info.id, success));
+                            log_to_file(file, &format!("{message_name} - {response_message}"));
+                        },
+                        // Anything else the reader sends on its own isn't an answer to us.
+                        _ => log_to_file(file, &format!("{message_name} - ignored")),
+                    }
+                },
+                Err(e) => log_to_file(file, &format!("CUSTOM_MESSAGE - {e}")),
+            }
+        },
+        message_types::ERROR_MESSAGE => {
+            // The reader couldn't make sense of something portal sent.
+            let detail = match parse::llrp_status(body) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => "no details".to_string(),
+                Err(e) => e.to_string(),
+            };
+            println!("Reader reported an error with message {}: {detail}", info.id);
+            log_to_file(file, &format!("{name} - {detail}"));
+        },
+        _ => {
+            log_to_file(file, &format!("Unhandled message type found! V: {} - {name}", info.version));
         },
     }
-    Ok(output)
-}
-
-#[derive(Debug)]
-pub struct TagData {
-    tag: u128,              // 96 bits possible
-    antenna: u16,           // short integer
-    rssi: i8,               // possible values -128 to +127
-    first_seen: u128,       // time since 00:00:00 UTC Jan 1 1970 in microseconds (1,000,000 per second, 1,000 per millisecond)
-    last_seen: u128,        // time since 00:00:00 UTC Jan 1 1970 in microseconds
-    reader_time: u128,
-    portal_time: u128,      // time since 00:00:00 UTC Jan 1 1970 in microseconds (1,000,000 per second, 1,000 per millisecond)
-}
-
-impl TagData {
-    pub fn tag(&self) -> u128 {
-        return self.tag;
-    }
-}
-
-fn process_reader_event_notification(buf: &[u8;BUFFER_SIZE], start_ix: usize, max_ix: &usize) -> Result<Option<(usize, u8)>, &'static str> {
-    let mut bits = ((buf[start_ix] as u32) << 24) +
-           ((buf[start_ix+1] as u32) << 16) +
-           ((buf[start_ix+2] as u32) << 8) +
-            (buf[start_ix+3] as u32);
-    let mut param_info = match llrp::bit_masks::get_param_type(&bits) {
-        Ok(info) => info,
-        Err(_) => return Err("unable to get parameter info"),
-    };
-    if parameter_types::READER_EVENT_NOTIFICATION_DATA != param_info.kind {
-        return Err("invalid tlv parameter")
-    }
-    let mut param_ix = start_ix + 4;
-    let mut output: Option<(usize, u8)> = None;
-    while param_ix < *max_ix {
-        bits = ((buf[param_ix] as u32) << 24) +
-               ((buf[param_ix+1] as u32) << 16) +
-               ((buf[param_ix+2] as u32) << 8) +
-                (buf[param_ix+3] as u32);
-        param_info = match llrp::bit_masks::get_param_type(&bits) {
-            Ok(info) => info,
-            Err(_) => return Err("unable to get parameter info"),
-        };
-        match param_info.kind {
-            parameter_types::UTC_TIMESTAMP => { },
-            parameter_types::ANTENNA_EVENT => {
-                // bytes 0, 1, 2, 3 are the TLV Parameter information, type and length -- ignore
-                // byte 4 is the connected bit, 0x00 if not connected, 0x01 if connected
-                // bytes 5 and 6 are the antenna number, 0x00 0x01, 6 should be the only one that matters
-                let mut number = ((buf[param_ix+5] as usize) << 8) + (buf[param_ix+6] as usize);
-                if number > MAX_ANTENNAS {
-                    return Err("antenna number greater than the max number of antennas supported")
-                } else if number > 0 {
-                    number -= 1;
-                }
-                output = match buf[param_ix+4] {
-                    0x00 => Some((number, ANTENNA_STATUS_DISCONNECTED)),
-                    _ => Some((number, ANTENNA_STATUS_CONNECTED)),
-                };
-            },
-            _ => { },
-        }
-        param_ix += param_info.length as usize;
-    }
-    Ok(output)
-}
-
-fn process_custom_message(buf: &[u8;BUFFER_SIZE], start_ix: usize, max_ix: &usize) -> Result<Option<(u32, u16)>, &'static str> {
-    // first 32 bits are the vendor identifier
-    // next 8 bits are the message subtype
-    // the leftover bits are the vendor specified payload
-    if *max_ix < start_ix + 4 {
-        return Err("invalid length")
-    }
-    let vendor_id = ((buf[start_ix] as u32) << 24) +
-            ((buf[start_ix+1] as u32) << 16) +
-            ((buf[start_ix+2] as u32) << 8) +
-            (buf[start_ix+3] as u32);
-    let subtype = buf[start_ix+4] as u16;
-    return Ok(Some((vendor_id, subtype)));
-}
-
-fn process_llrp_status_parameter(buf: &[u8;BUFFER_SIZE], start_ix: usize, max_ix: &usize) -> Result<Option<String>, &'static str> {
-    // ---------- LLRPStatus Parameter ----------
-    // first 6 bits are reserved
-    // next 10 bits are Type (287)
-    // next 16 bits are the length of the message
-    // next 16 bits are status code
-    // next 16 bits are are error description bytecount (BC)
-    // what follows is BC bytes length error description as UTF-8 String
-    // optionally followed by FieldError Parameter
-            // first 6 bits are reserved
-            // next 10 bits are type (288)
-            // next 16 bits are the length of the parameter (8 bytes)
-            // next 16 bits are the FieldNum (field number for which the error applies)
-            // followed by a 16 bit integer specifying the error code (found under LLRP Status Codes)
-    // optionally followed by ParameterError Parameter
-            // first 6 bits are reserved
-            // next 10 bits are type (289)
-            // next 16 bits specify the parameter type that caused the error
-            // next 16 bits are the error code (possible values under LLRP Status Codes)
-            // optionally followed by FieldError Parameter
-            // optionally followed by ParameterError Parameter
-    let bits = ((buf[start_ix] as u32) << 24) +
-            ((buf[start_ix+1] as u32) << 16) +
-            ((buf[start_ix+2] as u32) << 8) +
-            (buf[start_ix+3] as u32);
-    let param_info = match llrp::bit_masks::get_param_type(&bits) {
-        Ok(info) => info,
-        Err(_) => return Err("unable to get parameter info"),
-    };
-    if parameter_types::LLRP_STATUS != param_info.kind {
-        println!("invalid llrp status parameter parsed: {}", param_info.kind);
-        return Err("invalid llrp status parameter")
-    }
-    let mut param_ix = start_ix + 4;
-    let mut output: Option<String> = None;
-    let code: u16 = ((buf[param_ix] as u16) << 8) +
-            (buf[param_ix+1] as u16);
-    if parameter_types::M_SUCCESS != code {
-        let status_name = match parameter_types::get_llrp_status_name(code) {
-            Some(stat) => stat,
-            None => "UNKNOWN"
-        };
-        let error_description_bytecount: usize = ((buf[param_ix+2] as usize) << 8) +
-                (buf[param_ix+3] as usize);
-        param_ix += 4;
-        if param_ix + error_description_bytecount + 1 > *max_ix {
-            return Err("error message length longer than parameter reported length")
-        }
-        let error_description = match str::from_utf8(&buf[param_ix..param_ix+error_description_bytecount+1]) {
-            Ok(desc) => desc,
-            Err(_) => return Err("unable to convert error description to string")
-        };
-        output = Some(format!("{status_name}: {error_description}"));
-        // potentially process FieldError Parameter and ParameterError Parameter after this
-    }
-    return Ok(output)
-}
-
-fn process_reader_config(buf: &[u8;BUFFER_SIZE], start_ix: usize, max_ix: &usize) -> Result<Option<[u8;MAX_ANTENNAS]>, &'static str> {
-    let mut bits: u32;
-    let mut param_info: ParamTypeInfo;
-    let mut param_ix = start_ix;
-    let mut output: [u8;MAX_ANTENNAS] = [0;MAX_ANTENNAS];
-    let mut antenna_found = false;
-    while param_ix < *max_ix {
-        bits = ((buf[param_ix] as u32) << 24) +
-               ((buf[param_ix+1] as u32) << 16) +
-               ((buf[param_ix+2] as u32) << 8) +
-                (buf[param_ix+3] as u32);
-        param_info = match llrp::bit_masks::get_param_type(&bits) {
-            Ok(info) => info,
-            Err(_) => return Err("unable to get parameter info"),
-        };
-        match param_info.kind {
-            parameter_types::ANTENNA_PROPERTIES => {
-                // bytes 0, 1, 2, 3 are the TLV Parameter information, type and length -- ignore
-                // byte 4 is the connected bit, 0x00 if not connected, 0x80 if connected
-                // bytes 5 and 6 are the antenna number, 0x00 0x01, 6 should be the only one that matters
-                // bytes 7 and 8 are the antenna gain -- ignore
-                let mut number = ((buf[param_ix+5] as usize) << 8) + (buf[param_ix+6] as usize);
-                if number > MAX_ANTENNAS {
-                    return Err("antenna number greater than the max number of antennas supported")
-                } else if number > 0 {
-                    number -= 1;
-                }
-                output[number] = match buf[param_ix+4] {
-                    0x00 => ANTENNA_STATUS_DISCONNECTED,
-                    _ => ANTENNA_STATUS_CONNECTED,
-                };
-                antenna_found = true;
-            },
-            parameter_types::ANTENNA_CONFIGURATION => { },
-            parameter_types::READER_EVENT_NOTIFICATION_SPEC => { },
-            parameter_types::RO_REPORT_SPEC => { },
-            parameter_types::ACCESS_REPORT_SPEC => { },
-            parameter_types::LLRP_CONFIGURATION_STATE_VALUE => { },
-            parameter_types::KEEPALIVE_SPEC => { },
-            parameter_types::GPI_PORT_CURRENT_STATE => { },
-            parameter_types::GPO_WRITE_DATA => { },
-            parameter_types::CUSTOM_PARAMETER => { },
-            parameter_types::LLRP_STATUS => { },
-            parameter_types::IDENTIFICATION => { },
-            other => {
-                println!("unknown parameter type found: {:?}", other);
-            }
-        }
-        param_ix += param_info.length as usize;
-    }
-    if !antenna_found {
-        return Ok(None)
-    }
-    Ok(Some(output))
-}
-
-fn process_tag_read(buf: &[u8;BUFFER_SIZE], start_ix: usize, max_ix: &usize) -> Result<Option<TagData>, &'static str> {
-    let mut bits: u32 = ((buf[start_ix] as u32) << 24) +
-                    ((buf[start_ix+1] as u32) << 16) +
-                    ((buf[start_ix+2] as u32) << 8) +
-                    (buf[start_ix+3] as u32);
-    let mut param_info = match llrp::bit_masks::get_param_type(&bits) {
-        Ok(info) => info,
-        Err(_) => return Err("unable to get parameter info"),
-    };
-    // verify we actually got tag data
-    if param_info.kind != parameter_types::TAG_REPORT_DATA {
-        return Ok(None)
-    }
-    if param_info.length < 5 {
-        return Ok(None)
-    }
-    // gather 
-    let mut data: TagData = TagData {
-        tag: 0,
-        antenna: 0,
-        rssi: 0,
-        first_seen: 0,
-        last_seen: 0,
-        reader_time: 0,
-        portal_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros(),
-    };
-    let mut param_ix = start_ix + 4;
-    while param_ix < *max_ix {
-        bits = u32::from_be_bytes([buf[param_ix], buf[param_ix+1], buf[param_ix+2], buf[param_ix+3]]);
-        param_info = match llrp::bit_masks::get_param_type(&bits) {
-            Ok(info) => info,
-            Err(_) => return Err("unable to get parameter info"),
-        };
-        match param_info.kind {
-            // don't need these next three
-            parameter_types::RO_SPEC_ID => { },
-            parameter_types::C1G2_PC => { },
-            parameter_types::C1G2_CRC => { },
-            // need these
-            parameter_types::EPC_96 => {
-                data.tag = ((buf[param_ix+1] as u128) << 88) +
-                        ((buf[param_ix+2] as u128) << 80) +
-                        ((buf[param_ix+3] as u128) << 72) +
-                        ((buf[param_ix+4] as u128) << 64) +
-                        ((buf[param_ix+5] as u128) << 56) +
-                        ((buf[param_ix+6] as u128) << 48) +
-                        ((buf[param_ix+7] as u128) << 40) +
-                        ((buf[param_ix+8] as u128) << 32) +
-                        ((buf[param_ix+9] as u128) << 24) +
-                        ((buf[param_ix+10] as u128) << 16) +
-                        ((buf[param_ix+11] as u128) << 8) +
-                        (buf[param_ix+12] as u128);
-            },
-            parameter_types::ANTENNA_ID => {
-                data.antenna = ((buf[param_ix+1] as u16) << 8) +
-                            (buf[param_ix+2] as u16);
-            },
-            parameter_types:: PEAK_RSSI => {
-                data.rssi = buf[param_ix+1] as i8;
-            },
-            parameter_types::FIRST_SEEN_TIMESTAMP_UTC => {
-                data.reader_time = ((buf[param_ix+1] as u128) << 56) +
-                                ((buf[param_ix+2] as u128) << 48) +
-                                ((buf[param_ix+3] as u128) << 40) +
-                                ((buf[param_ix+4] as u128) << 32) +
-                                ((buf[param_ix+5] as u128) << 24) +
-                                ((buf[param_ix+6] as u128) << 16) +
-                                ((buf[param_ix+7] as u128) << 8) +
-                                (buf[param_ix+8] as u128);
-            },
-            parameter_types::LAST_SEEN_TIMESTAMP_UTC => {
-                data.last_seen = ((buf[param_ix+1] as u128) << 56) +
-                                ((buf[param_ix+2] as u128) << 48) +
-                                ((buf[param_ix+3] as u128) << 40) +
-                                ((buf[param_ix+4] as u128) << 32) +
-                                ((buf[param_ix+5] as u128) << 24) +
-                                ((buf[param_ix+6] as u128) << 16) +
-                                ((buf[param_ix+7] as u128) << 8) +
-                                (buf[param_ix+8] as u128);
-            },
-            _ => {
-                //println!("Unknown value found.")
-            }
-        }
-        param_ix += param_info.length as usize;
-    }
-    Ok(Some(data))
 }

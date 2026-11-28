@@ -138,16 +138,16 @@ impl Read {
         &self.ident_type
     }
 
-    pub fn is_valid(&self) -> bool {
-        let mut output = true;
-        match self.ident_type.as_str() {
-            READ_IDENT_TYPE_CHIP | READ_IDENT_TYPE_BIB => {},
-            _ => output = false,
-        }
-        match self.kind.as_str() {
-            READ_KIND_MANUAL | READ_KIND_CHIP => {}
-            _ => output = false,
-        }
-        output
+    /// reader or manual.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// Sets the identifier type (chip or bib) and kind (reader or manual), which
+    /// `new` always sets to chip and reader.
+    pub fn with_type(mut self, ident_type: String, kind: String) -> Read {
+        self.ident_type = ident_type;
+        self.kind = kind;
+        self
     }
 }

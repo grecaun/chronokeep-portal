@@ -195,7 +195,7 @@ fn stop_while_a_start_is_waiting_ends_stopped() {
     _ = std::fs::remove_file(path);
 }
 
-use crate::remote::remote_util::tests::{client, fake_remote, reads as test_reads, Mode};
+use crate::remote::remote_util::tests::{fake_remote, reads as test_reads, Mode};
 
 fn remote(id: i64, name: &str, url: &str, enabled: bool) -> api::Api {
     api::Api::new(id, String::from(name), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), format!("{name}-key"), String::from(url), enabled, false, String::from("pc"))
@@ -311,21 +311,54 @@ fn reads_past_one_pass_are_sent_without_waiting() {
 }
 
 #[test]
-fn a_failing_api_is_tried_with_one_batch_first() {
-    let (url, batches) = fake_remote(Mode::Status500);
-    let api = remote(1, "a", &url, true);
-    let (done, errors) = upload_to_api(&client(), &api, test_reads(250), true);
-    assert!(done.is_empty());
-    assert_eq!(errors, 1);
-    assert_eq!(*batches.lock().unwrap(), vec![100], "only the first batch was tried");
+fn a_read_the_api_turns_down_is_not_sent_every_pass() {
+    let path = "./test_uploader_rejected.sqlite";
+    let (url, batches) = fake_remote(Mode::RejectChip("1005"));
+    let mut a = 0;
+    let (up, sqlite) = uploader_with(path, |sq| {
+        a = sq.save_api(&remote(0, "a", &url, true)).unwrap();
+        sq.save_reads(&test_reads(150)).unwrap();
+    });
+    let run = start(&up);
+    // Everything but the one read it won't take.
+    let begin = Instant::now();
+    while sqlite.lock().unwrap().get_reads_not_uploaded_to(a, 1000).unwrap().len() != 1 {
+        assert!(begin.elapsed() < Duration::from_secs(10), "reads never reached the api");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let requests = batches.lock().unwrap().len();
+    // More passes don't send it again.
+    for _ in 0..3 {
+        up.wake();
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(batches.lock().unwrap().len(), requests, "the turned down read was sent again");
+    let left = sqlite.lock().unwrap().get_reads_not_uploaded_to(a, 1000).unwrap();
+    assert_eq!(left[0].chip(), "1005");
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
 }
 
 #[test]
-fn a_failing_api_that_answers_gets_the_rest() {
-    let (url, batches) = fake_remote(Mode::Ok);
-    let api = remote(1, "a", &url, true);
-    let (done, errors) = upload_to_api(&client(), &api, test_reads(250), true);
-    assert_eq!(done.len(), 250);
-    assert_eq!(errors, 0);
-    assert_eq!(*batches.lock().unwrap(), vec![100, 100, 50]);
+fn auto_upload_starts_again_after_a_run_panicked() {
+    // Before, a panic poisoned the run lock and every later start returned at once.
+    let path = "./test_uploader_after_panic.sqlite";
+    let (up, sqlite) = uploader(path);
+    let t = up.clone();
+    _ = thread::spawn(move || {
+        let _held = t.run_lock.lock().unwrap();
+        panic!("a run that panicked");
+    }).join();
+    assert!(up.run_lock.is_poisoned());
+    let run = start(&up);
+    wait_for(&up, Status::Running);
+    up.stop();
+    run.recv_timeout(Duration::from_secs(5)).expect("stopped");
+    wait_for(&up, Status::Stopped);
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
 }

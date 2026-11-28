@@ -124,7 +124,7 @@ pub fn add_rospec(id: &u32, rospec_id: &u32) -> [u8;96] {
         // TLV Param - RO Report Spec
         ((parameter_types::RO_REPORT_SPEC & 0xFF00) >> 8) as u8,
         (parameter_types::RO_REPORT_SPEC & 0xFF) as u8,
-        // length 24
+        // length 34
         0x00, 0x22,
         // ro report trigger - 2 -- this and N=1 tells it to report every read to us
         0x02,
@@ -239,7 +239,7 @@ pub fn get_reader_config(id: &u32, ant_id: &u16, config: &u8, gpi_port: &u16, gp
         // convert 16 bits to two 8 bit unsigned ints
         ((header & 0xFF00) >> 8) as u8,
         (header & 0x00FF) as u8,
-        // length 20
+        // length 17
         0x00, 0x00, 0x00, 0x11,
         // convert id to 4 bytes
         ((id & 0xFF000000) >> 24) as u8,
@@ -379,7 +379,7 @@ pub fn set_reader_config(id: &u32) -> [u8;41] {
         // Param - Events and Reports
         ((parameter_types::EVENTS_AND_REPORTS & 0xFF00) >> 8) as u8,
         (parameter_types::EVENTS_AND_REPORTS & 0xFF) as u8,
-        // length 7
+        // length 5
         0x00, 0x05,
         // Hold events and reports upon reconnect: yes
         0x80
@@ -389,10 +389,6 @@ pub fn set_reader_config(id: &u32) -> [u8;41] {
 
 pub fn close_connection(id: &u32) -> [u8;10] {
     len_10(message_types::CLOSE_CONNECTION, id)
-}
-
-pub fn get_report() {
-    todo!()
 }
 
 pub fn keepalive_ack(id: &u32) -> [u8;10] {

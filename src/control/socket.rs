@@ -25,7 +25,6 @@ use crate::battery;
 use crate::{screen::CharacterDisplay};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
-use reqwest::header::{HeaderMap, CONTENT_TYPE, AUTHORIZATION};
 use socket2::{Socket, Type, Protocol, Domain};
 
 use crate::{control::{client::{self, Client}, exit, SETTING_AUTO_REMOTE, SETTING_PORTAL_NAME, socket::requests::AutoUploadQuery, sound::{self, SoundType}}, database::{Database, sqlite}, network::api::{self, Api}, notifier::{self, Notifier}, objects::{read, setting::{self, Setting}}, processor, reader::{self, MAX_ANTENNAS, auto_connect, reconnector::Reconnector, zebra}, remote::{self, heartbeat::Heartbeat, remote_util, uploader::{self, Uploader, info::UploadInfo}}, sound_board::Voice};
@@ -1538,11 +1537,14 @@ fn handle_stream(
                                 continue;
                             };
                             println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
-                            let (modified_reads, e_count) = remote_util::upload_all_reads(http_client, &api, to_upload.clone());
-                            println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), e_count);
+                            let outcome = remote_util::upload_reads_to(http_client, &api, &to_upload, &|| true);
+                            let modified_reads = outcome.uploaded;
+                            println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), outcome.errors);
                             uploaded = uploaded.max(modified_reads.len());
-                            if e_count > 0 {
-                                failures.push(format!("{} ({} of {} reads sent)", api.nickname(), modified_reads.len(), to_upload.len()));
+                            if outcome.stopped {
+                                failures.push(format!("{} ({} of {} reads sent before it stopped answering)", api.nickname(), modified_reads.len(), to_upload.len()));
+                            } else if !outcome.rejected.is_empty() {
+                                failures.push(format!("{} (turned down {} of {} reads)", api.nickname(), outcome.rejected.len(), to_upload.len()));
                             }
                             if let Ok(mut sq) = sqlite.lock() {
                                 match sq.mark_reads_uploaded_to(api.id(), &modified_reads) {
@@ -1623,32 +1625,6 @@ fn handle_stream(
                         }
                         AutoUploadQuery::Status => {
                             no_error = write_uploader_status(&client, uploader.status());
-                        }
-                    }
-                },
-                requests::Request::ReadsAdd { read } => {
-                    if read.is_valid() == false {
-                        no_error = write_error(&client, errors::Errors::InvalidRead)
-                    } else {
-                        let reads: Vec<read::Read> = vec![read];
-                        let mut saved = false;
-                        if let Ok(mut sq) = sqlite.lock() {
-                            match sq.save_reads(&reads) {
-                                Ok(_) => {
-                                    saved = true;
-                                },
-                                Err(e) => {
-                                    println!("Error saving manual read: {e}");
-                                    no_error = write_error(&client, errors::Errors::DatabaseError {
-                                        message: format!("error saving manual read: {e}")
-                                    });
-                                }
-                            }
-                        }
-                        // Sent once the database is unlocked. Failures are other clients'
-                        // problems, so they don't end this client's connection.
-                        if saved {
-                            _ = broadcast_reads(&control_sockets, &read_repeaters, &reads);
                         }
                     }
                 },
@@ -2119,46 +2095,14 @@ pub(crate) fn save_api_list(sq: &mut sqlite::SQLite, list: Vec<Api>) -> Result<(
     Ok(())
 }
 
-fn construct_headers(key: &str) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(AUTHORIZATION, format!("Bearer {key}").parse().unwrap());
-    headers
-}
-
+/// Sends one request with `reads` to `api`. Returns how many reads it saved.
 pub fn upload_reads(
     http_client: &reqwest::blocking::Client,
     api: &Api,
     reads: &[read::Read]
 ) -> Result<usize, errors::Errors> {
-    let url = api.uri();
-    let response = match http_client.post(format!("{url}reads/add"))
-        .headers(construct_headers(api.token()))
-        .json(&remote::requests::UploadReadsRequest {
-            dev: String::from(api.device_name()),
-            reads: reads.to_vec()
-        })
-        .send() {
-            Ok(resp) => resp,
-            Err(e) => {
-                return Err(errors::Errors::ServerError { message: format!("error trying to talk to api: {e}") })
-            }
-        };
-    let output = match response.status() {
-        reqwest::StatusCode::OK => {
-            let resp_body: remote::responses::UploadReadsResponse = match response.json() {
-                Ok(it) => it,
-                Err(e) => {
-                    return Err(errors::Errors::ServerError { message: format!("error trying to parse response from api: {e}") })
-                }
-            };
-            resp_body.count
-        },
-        other => {
-            return Err(errors::Errors::ServerError { message: format!("invalid status code: {other}") })
-        }
-    };
-    Ok(output)
+    remote_util::post_reads(http_client, api, reads)
+        .map_err(|e| errors::Errors::ServerError { message: e.to_string() })
 }
 
 #[cfg(test)]

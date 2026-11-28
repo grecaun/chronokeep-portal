@@ -34,26 +34,41 @@ pub const UPLOAD_READ_THRESHOLD: usize = 25;
 /// waits on a long backlog.
 pub const MAX_READS_PER_PASS: usize = 20 * NUMBER_READS_PER_UPLOAD;
 
-/// Uploads `reads` to `api`, returning the reads it took and the number of failed
-/// requests. If the API has been `failing`, one batch is sent first, and the rest
-/// only if that one works, so an API that's down costs one request a pass.
-fn upload_to_api(
-    http_client: &reqwest::blocking::Client,
-    api: &api::Api,
-    mut reads: Vec<read::Read>,
-    failing: bool,
-) -> (Vec<read::Read>, usize) {
-    if !failing || reads.len() <= NUMBER_READS_PER_UPLOAD {
-        return remote_util::upload_all_reads(http_client, api, reads);
+/// Where the next pass for an API starts: every read with an id up to this one has
+/// been sent to it, or turned down by it. Keyed by API id, URI and key, since
+/// changing the URI or key starts that API over.
+type Cursors = HashMap<(i64, String, String), i64>;
+
+fn cursor_key(api: &api::Api) -> (i64, String, String) {
+    (api.id(), String::from(api.uri()), String::from(api.token()))
+}
+
+/// The cursor after a pass over `sent` (in id order): just before the first read
+/// that was neither uploaded nor turned down, or the last read if all were.
+fn next_cursor(sent: &[read::Read], outcome: &remote_util::UploadOutcome, current: i64) -> i64 {
+    let done: std::collections::HashSet<i64> = outcome.uploaded.iter().chain(outcome.rejected.iter()).map(|r| r.id()).collect();
+    match sent.iter().find(|r| !done.contains(&r.id())) {
+        Some(first_left) => (first_left.id() - 1).max(current),
+        None => sent.last().map(|r| r.id()).unwrap_or(current).max(current),
     }
-    let rest = reads.split_off(NUMBER_READS_PER_UPLOAD);
-    let (mut uploaded, e_count) = remote_util::upload_all_reads(http_client, api, reads);
-    if e_count > 0 {
-        return (uploaded, e_count);
+}
+
+/// Marks the uploader stopped if its thread panics, so its status doesn't stay
+/// Running with nothing running.
+struct StopOnPanic<'a>(&'a Uploader);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut status = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
+            *status = Status::Stopped;
+            drop(status);
+            if let Ok(mut inf) = self.0.info.lock() {
+                inf.update_status(Status::Stopped, 0);
+            }
+            println!("Auto upload stopped after an error.");
+        }
     }
-    let (mut more, e_count) = remote_util::upload_all_reads(http_client, api, rest);
-    uploaded.append(&mut more);
-    (uploaded, e_count)
 }
 
 /// What the upload loop is waiting on between uploads.
@@ -191,10 +206,9 @@ impl Uploader {
         // and this one waits for it, so only one ever uploads.
         let my_run = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.wake();
-        let _running = match self.run_lock.lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
+        // A run that panicked leaves the lock poisoned; that run is over, so carry on.
+        let _running = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _stop_on_panic = StopOnPanic(self);
         if self.generation.load(Ordering::SeqCst) != my_run {
             // Stopped, or replaced by a newer run, while waiting. If it was a stop,
             // the earlier run may already be gone, so finish the stop here (a newer
@@ -233,7 +247,13 @@ impl Uploader {
         }
         // Consecutive failed upload requests for each Remote API, by API id.
         let mut failures: HashMap<i64, usize> = HashMap::new();
+        let mut cursors: Cursors = HashMap::new();
         let mut warned_no_api = false;
+        // Stop between requests once this run is stopped, replaced, or portal is shutting down.
+        let keep_going = || {
+            self.generation.load(Ordering::SeqCst) == my_run
+                && self.server_keepalive.lock().map(|ka| *ka).unwrap_or(false)
+        };
         // work loop
         loop {
             // exit our loop if this run was stopped or replaced by a newer one
@@ -277,19 +297,22 @@ impl Uploader {
                 warned_no_api = false;
             }
             failures.retain(|id, _| apis.iter().any(|a| a.id() == *id));
+            cursors.retain(|key, _| apis.iter().any(|a| cursor_key(a) == *key));
             // APIs that are working go first, so one that's down doesn't hold them up.
             apis.sort_by_key(|a| failures.get(&a.id()).copied().unwrap_or(0));
             // Set when an API has more reads waiting than one pass sends.
             let mut more_waiting = false;
             for api in &apis {
-                if self.generation.load(Ordering::SeqCst) != my_run {
+                if !keep_going() {
                     break;
                 }
                 // Each API gets the reads it hasn't been sent yet, so one turned on
                 // later (or that was down) catches up on everything it missed.
+                let key = cursor_key(api);
+                let cursor = cursors.get(&key).copied().unwrap_or(0);
                 let mut to_upload: Vec<read::Read> = Vec::new();
                 if let Ok(sq) = self.sqlite.lock() {
-                    match sq.get_reads_not_uploaded_to(api.id(), MAX_READS_PER_PASS) {
+                    match sq.get_reads_not_uploaded_to_after(api.id(), cursor, MAX_READS_PER_PASS) {
                         Ok(reads) => to_upload = reads,
                         Err(e) => println!("Error getting reads to upload to {}: {e}", api.nickname()),
                     }
@@ -298,22 +321,32 @@ impl Uploader {
                     continue;
                 }
                 let full_pass = to_upload.len() >= MAX_READS_PER_PASS;
-                let failing = failures.get(&api.id()).copied().unwrap_or(0) > 1;
                 println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
-                let (uploaded, e_count) = upload_to_api(&http_client, api, to_upload, failing);
-                println!("Uploaded {} reads to {} at {}. Error count: {}", uploaded.len(), api.nickname(), api.uri(), e_count);
-                if !uploaded.is_empty() {
+                let outcome = remote_util::upload_reads_to(&http_client, api, &to_upload, &keep_going);
+                println!("Uploaded {} reads to {} at {}. Error count: {}", outcome.uploaded.len(), api.nickname(), api.uri(), outcome.errors);
+                let mut recorded = true;
+                if !outcome.uploaded.is_empty() {
                     if let Ok(mut sq) = self.sqlite.lock() {
-                        if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &uploaded) {
+                        if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &outcome.uploaded) {
                             println!("Error updating uploaded reads: {e}");
+                            recorded = false;
                         }
+                    } else {
+                        recorded = false;
                     }
                 }
-                if e_count > 0 {
-                    *failures.entry(api.id()).or_insert(0) += e_count;
+                if !outcome.rejected.is_empty() {
+                    println!("{} turned down {} reads. They'll be sent again when portal next starts.", api.nickname(), outcome.rejected.len());
+                }
+                // Only move on once what was sent is recorded, so nothing is skipped.
+                if recorded {
+                    cursors.insert(key, next_cursor(&to_upload, &outcome, cursor));
+                }
+                if outcome.stopped && outcome.errors > 0 {
+                    *failures.entry(api.id()).or_insert(0) += outcome.errors;
                 } else {
                     failures.remove(&api.id());
-                    more_waiting |= full_pass;
+                    more_waiting |= full_pass && !outcome.stopped;
                 }
                 self.update_control_socks(failures.values().sum());
             }

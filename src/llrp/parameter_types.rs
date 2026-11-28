@@ -92,6 +92,7 @@ pub const LAST_SEEN_TIMESTAMP_UPTIME: u16 = 5;
 pub const TAG_SEEN_COUNT: u16 = 8;
 pub const CLIENT_REQUEST_OP_SPEC_RESULT: u16 = 15;
 pub const ACCESS_SPEC_ID: u16 = 16;
+pub const OP_SPEC_ID: u16 = 17;
 
 // Non-TV
 pub const RF_SURVEY_REPORT_DATA: u16 = 242;
@@ -115,7 +116,7 @@ pub const SPEC_LOOP_EVENT: u16 = 356;
 // LLRP Error Parameters
 pub const LLRP_STATUS: u16 = 287;
 pub const FIELD_ERROR: u16 = 288;
-pub const PARAMETER_EVENT: u16 = 289;
+pub const PARAMETER_ERROR: u16 = 289;
 pub const CUSTOM_PARAMETER: u16 = 1023;
 
 // Air Protocol Specific Parameters
@@ -128,7 +129,7 @@ pub const C1G2_UHF_MODE_TABLE_ENTRY: u16 = 329;
 // Reader Operations Parameters
 pub const C1G2_INVENTORY_COMMAND: u16 = 330;
 pub const C1G2_FILTER: u16 = 331;
-pub const C1G2_TAG_INVENTORY_MAST: u16 = 332;
+pub const C1G2_TAG_INVENTORY_MASK: u16 = 332;
 pub const C1G2_TAG_INVENTORY_STATE_AWARE_FILTER_ACTION: u16 = 333;
 pub const C1G2_TAG_INVENTORY_STATE_UNAWARE_FILTER_ACTION: u16 = 334;
 pub const C1G2_RF_CONTROL: u16 = 335;
@@ -278,6 +279,7 @@ pub fn get_parameter_name(kind: u16) -> Option<&'static str> {
         8 => Some("TAG_SEEN_COUNT"),
         15 => Some("CLIENT_REQUEST_OP_SPEC_RESULT"),
         16 => Some("ACCESS_SPEC_ID"),
+        17 => Some("OP_SPEC_ID"),
         242 => Some("RF_SURVEY_REPORT_DATA"),
         243 => Some("FREQUENCY_RSSI_LEVEL_ENTRY"),
         244 => Some("READER_EVENT_NOTIFICATION_SPEC"),
@@ -297,14 +299,14 @@ pub fn get_parameter_name(kind: u16) -> Option<&'static str> {
         356 => Some("SPEC_LOOP_EVENT"),
         287 => Some("LLRP_STATUS"),
         288 => Some("FIELD_ERROR"),
-        289 => Some("PARAMETER_EVENT"),
+        289 => Some("PARAMETER_ERROR"),
         1023 => Some("CUSTOM_PARAMETER"),
         327 => Some("C1G2_LLRP_CAPABILITIES"),
         328 => Some("C1G2_UHF_MODE_TABLE"),
         329 => Some("C1G2_UHF_MODE_TABLE_ENTRY"),
         330 => Some("C1G2_INVENTORY_COMMAND"),
         331 => Some("C1G2_FILTER"),
-        332 => Some("C1G2_TAG_INVENTORY_MAST"),
+        332 => Some("C1G2_TAG_INVENTORY_MASK"),
         333 => Some("C1G2_TAG_INVENTORY_STATE_AWARE_FILTER_ACTION"),
         334 => Some("C1G2_TAG_INVENTORY_STATE_UNAWARE_FILTER_ACTION"),
         335 => Some("C1G2_RF_CONTROL"),
@@ -336,6 +338,7 @@ pub fn get_parameter_name(kind: u16) -> Option<&'static str> {
         353 => Some("C1G2_BLOCK_ERASE_OP_SPEC_RESULT"),
         354 => Some("C1G2_BLOCK_WRITE_OP_SPEC_RESULT"),
         361 => Some("C1G2_BLOCK_PERMALOCK_OP_SPEC_RESULT"),
+        362 => Some("C1G2_GET_BLOCK_PERMALOCK_STATUS_OP_SPEC_RESULT"),
         _ => None,
     }
 }

@@ -18,9 +18,9 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use reqwest::header::{HeaderMap, HeaderValue, CONNECTION};
+use reqwest::{header::{HeaderMap, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE}, StatusCode};
 
-use crate::{control::socket, database::{sqlite, Database}, network::api, objects::read};
+use crate::{database::{sqlite, Database}, network::api, objects::read, remote::{requests, responses}};
 
 pub(crate) const NUMBER_READS_PER_UPLOAD: usize = 100;
 
@@ -38,123 +38,148 @@ pub fn http_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Clie
         .build()
 }
 
+/// Why a request to upload reads failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UploadFailure {
+    /// The API couldn't be reached, timed out, had a server error, or the request
+    /// couldn't be made. Worth trying again later, but not straight away.
+    Unavailable(String),
+    /// The API answered but didn't take the reads: a 4xx answer, or it saved a
+    /// different number of reads than were sent.
+    Rejected(String),
+}
+
+impl std::fmt::Display for UploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            UploadFailure::Unavailable(m) => write!(f, "unavailable: {m}"),
+            UploadFailure::Rejected(m) => write!(f, "rejected: {m}"),
+        }
+    }
+}
+
+/// Sends one request with `reads` to `api`. Returns how many reads the API says
+/// it saved.
+pub fn post_reads(
+    http_client: &reqwest::blocking::Client,
+    api: &api::Api,
+    reads: &[read::Read],
+) -> Result<usize, UploadFailure> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // A key with characters a header can't hold (say, a pasted newline) can't be sent.
+    let auth = HeaderValue::from_str(&format!("Bearer {}", api.token()))
+        .map_err(|_| UploadFailure::Unavailable(String::from("the API key has characters that can't be sent")))?;
+    headers.insert(AUTHORIZATION, auth);
+    let response = http_client.post(format!("{}reads/add", api.uri()))
+        .headers(headers)
+        .json(&requests::UploadReadsRequest {
+            dev: String::from(api.device_name()),
+            reads: reads.to_vec(),
+        })
+        .send()
+        .map_err(|e| UploadFailure::Unavailable(format!("error trying to talk to api: {e}")))?;
+    let status = response.status();
+    if status == StatusCode::OK {
+        let body: responses::UploadReadsResponse = response.json()
+            .map_err(|e| UploadFailure::Unavailable(format!("error trying to parse response from api: {e}")))?;
+        return Ok(body.count)
+    }
+    if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(UploadFailure::Unavailable(format!("invalid status code: {status}")))
+    }
+    Err(UploadFailure::Rejected(format!("invalid status code: {status}")))
+}
+
+/// What came of uploading reads to one API.
+#[derive(Debug, Default)]
+pub struct UploadOutcome {
+    /// Reads the API took, marked uploaded.
+    pub uploaded: Vec<read::Read>,
+    /// Reads the API turned down even when sent on their own, so sending them
+    /// again won't help.
+    pub rejected: Vec<read::Read>,
+    /// Failed requests.
+    pub errors: usize,
+    /// Stopped before every read was dealt with: the API was unavailable, or
+    /// `keep_going` said to stop.
+    pub stopped: bool,
+}
+
+fn mark_uploaded(read: &read::Read) -> read::Read {
+    let mut r = read.clone();
+    r.set_uploaded(read::READ_UPLOADED_TRUE);
+    r
+}
+
+/// Uploads `reads` to `api` in batches of NUMBER_READS_PER_UPLOAD, checking
+/// `keep_going` before each request. Stops at the first sign the API is
+/// unavailable instead of trying every batch. A batch the API turns down is sent
+/// again one read at a time, so one bad read can't hold the rest back.
+pub fn upload_reads_to(
+    http_client: &reqwest::blocking::Client,
+    api: &api::Api,
+    reads: &[read::Read],
+    keep_going: &dyn Fn() -> bool,
+) -> UploadOutcome {
+    let mut out = UploadOutcome::default();
+    for batch in reads.chunks(NUMBER_READS_PER_UPLOAD) {
+        if !keep_going() {
+            out.stopped = true;
+            return out;
+        }
+        let failure = match post_reads(http_client, api, batch) {
+            Ok(count) if count == batch.len() => {
+                out.uploaded.extend(batch.iter().map(mark_uploaded));
+                continue;
+            },
+            Ok(count) => UploadFailure::Rejected(format!("count doesn't match. {count} uploaded, expected {}", batch.len())),
+            Err(e) => e,
+        };
+        println!("Error uploading reads to {}: {failure}", api.nickname());
+        out.errors += 1;
+        if let UploadFailure::Unavailable(_) = failure {
+            out.stopped = true;
+            return out;
+        }
+        if batch.len() == 1 {
+            out.rejected.push(batch[0].clone());
+            continue;
+        }
+        // Find the reads it won't take.
+        for one in batch {
+            if !keep_going() {
+                out.stopped = true;
+                return out;
+            }
+            match post_reads(http_client, api, std::slice::from_ref(one)) {
+                Ok(1) => out.uploaded.push(mark_uploaded(one)),
+                Ok(_) | Err(UploadFailure::Rejected(_)) => {
+                    println!("{} turned down the read of {} at {}.{:03}.", api.nickname(), one.chip(), one.seconds(), one.milliseconds());
+                    out.rejected.push(one.clone());
+                },
+                Err(e) => {
+                    println!("Error uploading reads to {}: {e}", api.nickname());
+                    out.errors += 1;
+                    out.stopped = true;
+                    return out;
+                },
+            }
+        }
+    }
+    out
+}
+
+/// Uploads every read, returning the reads the API took and the number of failed
+/// requests.
 pub fn upload_all_reads(
     http_client: &reqwest::blocking::Client,
     api: &api::Api,
     reads: Vec<read::Read>
 ) -> (Vec<read::Read>, usize)
 {
-    let mut modified_reads: Vec<read::Read> = Vec::new();
-    let mut err_count: usize = 0;
-    // only upload in chunks of NUMBER_READS_PER_UPLOAD
-    if reads.len() > NUMBER_READS_PER_UPLOAD {
-        //println!("Attempting to upload {} reads.", reads.len());
-        // get the total number of full NUMBER_READS_PER_UPLOAD count loops to do
-        let num_loops = reads.len() / NUMBER_READS_PER_UPLOAD;
-        let mut loop_counter = 0;
-        // counter starts at 0, num_loops is at minimum 1
-        // after the first loop counter is 1 and should exit if only NUMBER_READS_PER_UPLOAD items
-        while loop_counter < num_loops {
-            let start_ix = loop_counter * NUMBER_READS_PER_UPLOAD;
-            let slice = &reads[start_ix..start_ix+NUMBER_READS_PER_UPLOAD];
-            match socket::upload_reads(http_client, api, &slice) {
-                Ok(count) => {
-                    // if we uploaded the correct
-                    if count == NUMBER_READS_PER_UPLOAD {
-                        for read in slice {
-                            modified_reads.push(read::Read::new(
-                                read.id(),
-                                String::from(read.chip()),
-                                read.seconds(),
-                                read.milliseconds(),
-                                read.reader_seconds(),
-                                read.reader_milliseconds(),
-                                read.antenna(),
-                                String::from(read.reader()),
-                                String::from(read.rssi()),
-                                read::READ_UPLOADED_TRUE
-                            ))
-                        }
-                    } else {
-                        println!("Error uploading reads. Count doesn't match. {} uploaded, expected {}", count, NUMBER_READS_PER_UPLOAD);
-                        err_count += 1;
-                    }
-                },
-                Err(e) => {
-                    println!("Error uploading reads: {:?}", e);
-                    err_count += 1;
-                }
-            }
-            loop_counter = loop_counter + 1;
-        }
-        let start_ix = loop_counter * NUMBER_READS_PER_UPLOAD;
-        let slice = &reads[start_ix..reads.len()];
-        // When the reads fill whole batches there's nothing left; don't send an empty request.
-        let leftover = if slice.is_empty() { Ok(0) } else { socket::upload_reads(http_client, api, &slice) };
-        match leftover {
-            Ok(count) => {
-                // Need to calculate the count... for 75 items (0-74)
-                // only 1 loop, start_ix should be (1 * NUMBER_READS_PER_UPLOAD)
-                // EX if NUMBER_READS_PER_UPLOAD is 50 : 75 - 50 = 25
-                let amt = reads.len() - start_ix;
-                // check for correct amout
-                if count == amt {
-                    for read in slice {
-                        modified_reads.push(read::Read::new(
-                            read.id(),
-                            String::from(read.chip()),
-                            read.seconds(),
-                            read.milliseconds(),
-                            read.reader_seconds(),
-                            read.reader_milliseconds(),
-                            read.antenna(),
-                            String::from(read.reader()),
-                            String::from(read.rssi()),
-                            read::READ_UPLOADED_TRUE
-                        ));
-                    }
-                } else {
-                    println!("Error uploading reads. Count doesn't match. {} uploaded, expected {}", count, amt);
-                    err_count += 1;
-                }
-            },
-            Err(e) => {
-                println!("Error uploading reads: {:?}", e);
-                err_count += 1;
-            }
-        }
-    } else if reads.len() > 0 {
-        //println!("Attempting to upload {} reads.", reads.len());
-        match socket::upload_reads(http_client, api, &reads) {
-            Ok(count) => {
-                // if we uploaded the correct
-                if count == reads.len() {
-                    for read in reads {
-                        modified_reads.push(read::Read::new(
-                            read.id(),
-                            String::from(read.chip()),
-                            read.seconds(),
-                            read.milliseconds(),
-                            read.reader_seconds(),
-                            read.reader_milliseconds(),
-                            read.antenna(),
-                            String::from(read.reader()),
-                            String::from(read.rssi()),
-                            read::READ_UPLOADED_TRUE
-                        ));
-                    }
-                } else {
-                    println!("Error uploading reads. Count doesn't match. {} uploaded, expected {}", count, reads.len());
-                    err_count += 1;
-                }
-            },
-            Err(e) => {
-                println!("Error uploading reads: {:?}", e);
-                err_count += 1;
-            }
-        }
-    }
-    return (modified_reads, err_count);
+    let out = upload_reads_to(http_client, api, &reads, &|| true);
+    (out.uploaded, out.errors)
 }
 
 /// Uploads every saved read to each enabled Chronokeep Remote API (the screen's

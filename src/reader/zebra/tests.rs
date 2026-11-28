@@ -1,0 +1,341 @@
+/*
+Chronokeep Portal - RFID Tag Reading Software
+Copyright (C) 2026 James Sentinella
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+use std::net::TcpListener;
+
+use super::*;
+use super::parse::tests::{tag_report, tlv};
+use crate::llrp::parameter_types as pt;
+
+/// A connected pair: portal's end (with the usual short read timeout) and the
+/// pretend reader's end.
+fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let portal = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    portal.set_read_timeout(Some(Duration::from_millis(STREAM_TIMOUT_MILLISECONDS))).unwrap();
+    let (reader, _) = listener.accept().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    (portal, reader)
+}
+
+fn message(kind: u16, id: u32, body: &[u8]) -> Vec<u8> {
+    let header: u16 = (1 << 10) + kind;
+    let mut out = header.to_be_bytes().to_vec();
+    out.extend(((10 + body.len()) as u32).to_be_bytes());
+    out.extend(id.to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn success() -> Vec<u8> {
+    tlv(pt::LLRP_STATUS, &[0, 0, 0, 0])
+}
+
+fn failure() -> Vec<u8> {
+    tlv(pt::LLRP_STATUS, &[0, 101, 0, 0])
+}
+
+/// Sends `bytes` from the reader and gives them a moment to arrive.
+fn send(reader: &mut TcpStream, bytes: &[u8]) {
+    reader.write_all(bytes).unwrap();
+    reader.flush().unwrap();
+    thread::sleep(Duration::from_millis(20));
+}
+
+fn read_once(portal: &mut TcpStream, pending: &mut Vec<u8>) -> Result<ReadData, std::io::Error> {
+    let buf: &mut [u8; BUFFER_SIZE] = &mut [0; BUFFER_SIZE];
+    read(portal, buf, pending, 0)
+}
+
+/// The type and id of the next message the reader gets from portal.
+fn received(reader: &mut TcpStream) -> (u16, u32) {
+    let mut header = [0u8; 10];
+    reader.read_exact(&mut header).unwrap();
+    let info = llrp::bit_masks::get_msg_type(&header).unwrap();
+    let mut body = vec![0u8; info.length as usize - 10];
+    reader.read_exact(&mut body).unwrap();
+    (info.kind, info.id)
+}
+
+fn nothing_received(reader: &mut TcpStream) -> bool {
+    reader.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut byte = [0u8; 1];
+    let none = matches!(reader.read(&mut byte), Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut);
+    reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    none
+}
+
+#[test]
+fn a_header_split_across_reads() {
+    // Before, a leftover of 1, 4 or 5 bytes read its length partly from old bytes.
+    for split in 1..10 {
+        let (mut portal, mut reader) = pair();
+        let mut pending = Vec::new();
+        let msg = message(message_types::ADD_ROSPEC_RESPONSE, 7, &success());
+        send(&mut reader, &msg[..split]);
+        let first = read_once(&mut portal, &mut pending).unwrap();
+        assert!(first.status_messages.is_empty(), "split {split}");
+        send(&mut reader, &msg[split..]);
+        let second = read_once(&mut portal, &mut pending).unwrap();
+        assert_eq!(second.status_messages, vec![(message_types::ADD_ROSPEC_RESPONSE, 7, true)], "split {split}");
+        assert!(pending.is_empty());
+    }
+}
+
+#[test]
+fn a_message_spread_over_many_reads() {
+    // Before, a message that needed more than two reads was thrown away.
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    let msg = message(message_types::RO_ACCESS_REPORT, 1, &[tag_report(1, 5), tag_report(2, 6)].concat());
+    let mut tags = Vec::new();
+    for chunk in msg.chunks(3) {
+        send(&mut reader, chunk);
+        tags.extend(read_once(&mut portal, &mut pending).unwrap().tags);
+    }
+    assert_eq!(tags.len(), 2);
+}
+
+#[test]
+fn several_messages_and_part_of_one_in_a_read() {
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    let a = message(message_types::ADD_ROSPEC_RESPONSE, 1, &success());
+    let b = message(message_types::ENABLE_ROSPEC_RESPONSE, 2, &failure());
+    let c = message(message_types::START_ROSPEC_RESPONSE, 3, &success());
+    send(&mut reader, &[a, b, c[..5].to_vec()].concat());
+    let data = read_once(&mut portal, &mut pending).unwrap();
+    assert_eq!(data.status_messages, vec![
+        (message_types::ADD_ROSPEC_RESPONSE, 1, true),
+        (message_types::ENABLE_ROSPEC_RESPONSE, 2, false),
+    ]);
+    send(&mut reader, &c[5..]);
+    let data = read_once(&mut portal, &mut pending).unwrap();
+    assert_eq!(data.status_messages, vec![(message_types::START_ROSPEC_RESPONSE, 3, true)]);
+}
+
+#[test]
+fn part_of_a_message_survives_a_read_timeout() {
+    // Before, a timeout between the two halves of a message dropped the first half.
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    let msg = message(message_types::DELETE_ROSPEC_RESPONSE, 4, &success());
+    send(&mut reader, &msg[..12]);
+    read_once(&mut portal, &mut pending).unwrap();
+    let timed_out = read_once(&mut portal, &mut pending).unwrap_err();
+    assert!(matches!(timed_out.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+    send(&mut reader, &msg[12..]);
+    let data = read_once(&mut portal, &mut pending).unwrap();
+    assert_eq!(data.status_messages, vec![(message_types::DELETE_ROSPEC_RESPONSE, 4, true)]);
+}
+
+#[test]
+fn a_message_too_short_to_be_real_is_an_error() {
+    // Before, a length of 0 looped forever.
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    let mut msg = message(message_types::KEEPALIVE, 1, &[]);
+    msg[2..6].copy_from_slice(&0u32.to_be_bytes());
+    send(&mut reader, &msg);
+    let e = read_once(&mut portal, &mut pending).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidData);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn a_message_longer_than_any_reader_sends_is_an_error() {
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    let mut msg = message(message_types::KEEPALIVE, 1, &[]);
+    msg[2..6].copy_from_slice(&((MAX_MESSAGE_LENGTH + 1) as u32).to_be_bytes());
+    send(&mut reader, &msg);
+    assert_eq!(read_once(&mut portal, &mut pending).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn the_reader_closing_the_connection_is_an_error() {
+    // Before, a closed connection read as no data, spinning until the keepalive check.
+    let (mut portal, reader) = pair();
+    let mut pending = Vec::new();
+    drop(reader);
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(read_once(&mut portal, &mut pending).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn keepalives_are_answered_with_their_id() {
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    send(&mut reader, &message(message_types::KEEPALIVE, 4321, &[]));
+    let data = read_once(&mut portal, &mut pending).unwrap();
+    assert!(data.last_ka_received_at > 0);
+    assert_eq!(received(&mut reader), (message_types::KEEPALIVE_ACK, 4321));
+}
+
+#[test]
+fn unknown_custom_messages_are_not_responses() {
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    // vendor 161, subtype 5 (a tag event notification)
+    send(&mut reader, &message(message_types::CUSTOM_MESSAGE, 9, &[0, 0, 0, 161, 5, 0]));
+    assert!(read_once(&mut portal, &mut pending).unwrap().status_messages.is_empty());
+    // a purge tags response is one
+    let mut purged = vec![0, 0, 0, 161, 4];
+    purged.extend(success());
+    send(&mut reader, &message(message_types::CUSTOM_MESSAGE, 10, &purged));
+    assert_eq!(read_once(&mut portal, &mut pending).unwrap().status_messages, vec![(message_types::CUSTOM_MESSAGE, 10, true)]);
+}
+
+struct Steps {
+    portal: TcpStream,
+    reader: TcpStream,
+    msg_id: Arc<sync::Mutex<u32>>,
+    status: ReaderStatus,
+    attempt: u16,
+    expected: Option<u32>,
+}
+
+impl Steps {
+    fn new(status: ReaderStatus) -> Steps {
+        let (portal, reader) = pair();
+        Steps { portal, reader, msg_id: Arc::new(sync::Mutex::new(1)), status, attempt: 0, expected: None }
+    }
+
+    fn respond(&mut self, kind: u16, id: u32, ok: bool) {
+        on_response(&mut self.status, kind, id, ok, &mut self.attempt, &mut self.expected, &mut self.portal, &self.msg_id);
+    }
+}
+
+#[test]
+fn the_connect_steps_in_order() {
+    let mut s = Steps::new(ReaderStatus::ConnectingKeepalive);
+    let status = Arc::new(Mutex::new(ReaderStatus::ConnectingKeepalive));
+    start_sequence(&status, &mut s.portal, &s.msg_id, &mut s.expected);
+    let (kind, mut id) = received(&mut s.reader);
+    assert_eq!(kind, message_types::SET_READER_CONFIG);
+    let steps = [
+        (message_types::SET_READER_CONFIG_RESPONSE, ReaderStatus::ConnectingPurgeTags, vec![message_types::CUSTOM_MESSAGE]),
+        (message_types::CUSTOM_MESSAGE, ReaderStatus::ConnectingSetNoFilter, vec![message_types::SET_READER_CONFIG]),
+        (message_types::SET_READER_CONFIG_RESPONSE, ReaderStatus::ConnectingSetReaderConfig, vec![message_types::SET_READER_CONFIG]),
+        (message_types::SET_READER_CONFIG_RESPONSE, ReaderStatus::ConnectingDeleteAccessSpec,
+            vec![message_types::ENABLE_EVENTS_AND_REPORTS, message_types::GET_READER_CONFIG, message_types::DELETE_ACCESS_SPEC]),
+        (message_types::DELETE_ACCESS_SPEC_RESPONSE, ReaderStatus::ConnectingDeleteRospec, vec![message_types::DELETE_ROSPEC]),
+        (message_types::DELETE_ROSPEC_RESPONSE, ReaderStatus::ConnectingAddRospec, vec![message_types::ADD_ROSPEC]),
+        (message_types::ADD_ROSPEC_RESPONSE, ReaderStatus::ConnectingEnableRospec, vec![message_types::ENABLE_ROSPEC]),
+        (message_types::ENABLE_ROSPEC_RESPONSE, ReaderStatus::ConnectingStartRospec, vec![message_types::START_ROSPEC]),
+    ];
+    for (response, next, sent) in steps {
+        s.respond(response, id, true);
+        assert_eq!(s.status, next);
+        for kind in sent {
+            let got = received(&mut s.reader);
+            assert_eq!(got.0, kind, "after {next:?}");
+            id = got.1;
+        }
+    }
+    s.respond(message_types::START_ROSPEC_RESPONSE, id, true);
+    assert_eq!(s.status, ReaderStatus::Connected);
+    assert!(nothing_received(&mut s.reader));
+}
+
+#[test]
+fn a_response_to_an_earlier_request_is_ignored() {
+    let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
+    s.expected = Some(50);
+    s.respond(message_types::ADD_ROSPEC_RESPONSE, 49, true);
+    assert_eq!(s.status, ReaderStatus::ConnectingAddRospec);
+    s.respond(message_types::ADD_ROSPEC_RESPONSE, 50, true);
+    assert_eq!(s.status, ReaderStatus::ConnectingEnableRospec);
+}
+
+#[test]
+fn a_response_for_another_step_is_ignored() {
+    // Before, it marked the reader Errored and reconnected.
+    let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
+    s.respond(message_types::SET_READER_CONFIG_RESPONSE, 3, true);
+    assert_eq!(s.status, ReaderStatus::ConnectingAddRospec);
+    let mut s = Steps::new(ReaderStatus::Connected);
+    s.respond(message_types::SET_READER_CONFIG_RESPONSE, 3, true);
+    assert_eq!(s.status, ReaderStatus::Connected);
+}
+
+#[test]
+fn a_failing_step_is_retried_then_gives_up() {
+    // Before, the attempt count was never kept, so a failing step was retried forever.
+    let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
+    for attempt in 1..=MAX_STEP_ATTEMPTS {
+        let id = s.expected.unwrap_or(0);
+        s.respond(message_types::ADD_ROSPEC_RESPONSE, id, false);
+        assert_eq!(s.status, ReaderStatus::ConnectingAddRospec, "attempt {attempt}");
+        assert_eq!(received(&mut s.reader).0, message_types::ADD_ROSPEC);
+    }
+    let id = s.expected.unwrap();
+    s.respond(message_types::ADD_ROSPEC_RESPONSE, id, false);
+    assert_eq!(s.status, ReaderStatus::Errored);
+}
+
+#[test]
+fn a_success_starts_the_attempt_count_over() {
+    let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
+    s.respond(message_types::ADD_ROSPEC_RESPONSE, 0, false);
+    let id = s.expected.unwrap();
+    s.respond(message_types::ADD_ROSPEC_RESPONSE, id, true);
+    assert_eq!(s.attempt, 0);
+}
+
+#[test]
+fn nothing_to_delete_carries_on() {
+    // Before, a failed delete marked the reader Errored, since the retry checked the wrong step.
+    let mut s = Steps::new(ReaderStatus::ConnectingDeleteAccessSpec);
+    s.respond(message_types::DELETE_ACCESS_SPEC_RESPONSE, 0, false);
+    assert_eq!(s.status, ReaderStatus::ConnectingDeleteRospec);
+    assert_eq!(received(&mut s.reader).0, message_types::DELETE_ROSPEC);
+    let id = s.expected.unwrap();
+    s.respond(message_types::DELETE_ROSPEC_RESPONSE, id, false);
+    assert_eq!(s.status, ReaderStatus::ConnectingAddRospec);
+    assert_eq!(received(&mut s.reader).0, message_types::ADD_ROSPEC);
+}
+
+#[test]
+fn the_stop_steps() {
+    let mut s = Steps::new(ReaderStatus::StoppingDisableRospec);
+    // Stopping doesn't check ids: the disable was sent from another thread.
+    s.expected = Some(1);
+    s.respond(message_types::DISABLE_ROSPEC_RESPONSE, 999, true);
+    assert_eq!(s.status, ReaderStatus::StoppingDeleteRospec);
+    assert_eq!(received(&mut s.reader).0, message_types::DELETE_ROSPEC);
+    s.respond(message_types::DELETE_ROSPEC_RESPONSE, 0, false);
+    assert_eq!(s.status, ReaderStatus::Disconnected);
+}
+
+#[test]
+fn message_ids_count_up_and_wrap() {
+    let msg_id = Arc::new(sync::Mutex::new(u32::MAX));
+    assert_eq!(next_id(&msg_id), u32::MAX);
+    assert_eq!(next_id(&msg_id), 0);
+}
+
+#[test]
+fn reconnecting_stops_once_stopping() {
+    let status = Arc::new(Mutex::new(ReaderStatus::Connected));
+    assert!(may_reconnect(&status));
+    for stopping in [ReaderStatus::StoppingDisableRospec, ReaderStatus::StoppingDeleteRospec, ReaderStatus::Disconnected] {
+        set_status(&status, stopping);
+        assert!(!may_reconnect(&status));
+    }
+}

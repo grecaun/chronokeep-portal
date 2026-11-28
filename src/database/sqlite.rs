@@ -31,7 +31,25 @@ pub(crate) mod tests;
 const DATABASE_URI: &str = "./chronokeep-portal.sqlite";
 
 const DATABASE_VERSION_SETTING: &str = "PORTAL_DATABASE_VERSION";
-const DATABASE_VERSION: u16 = 7;
+const DATABASE_VERSION: u16 = 8;
+
+/// The chip_reads columns read_from_row expects, in order.
+const READ_COLUMNS: &str = "chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded, ident_type, kind";
+
+fn read_from_row(row: &rusqlite::Row) -> rusqlite::Result<read::Read> {
+    Ok(read::Read::new(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ).with_type(row.get(10)?, row.get(11)?))
+}
 
 const DATABASE_PATH_ENV: &str = "PORTAL_DATABASE_PATH";
 
@@ -107,26 +125,13 @@ impl SQLite {
     /// The most recently saved reads, newest first, with their database id.
     /// Used by the web page.
     pub fn get_recent_reads(&self, limit: usize) -> Result<Vec<read::Read>, DBError> {
-        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded FROM chip_reads ORDER BY chip_id DESC LIMIT ?1;") {
+        let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS} FROM chip_reads ORDER BY chip_id DESC LIMIT ?1;")) {
             Ok(stmt) => stmt,
             Err(e) => return Err(DBError::ConnectionError(e.to_string()))
         };
         let results = match stmt.query_map(
             [limit as i64],
-            |row| {
-                Ok(read::Read::new(
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            }) {
+            read_from_row) {
                 Ok(r) => r,
                 Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
             };
@@ -196,40 +201,62 @@ impl SQLite {
 
     fn update(&mut self, old_version: u16, new_version: u16) -> Result<(), DBError> {
         if old_version < new_version {
-            if old_version < 2 {
+            if old_version < 2 && new_version >= 2 {
                 if let Err(e) = self.update_to_v2() {
                     return Err(e)
                 }
             }
-            if old_version < 3 {
+            if old_version < 3 && new_version >= 3 {
                 if let Err(e) = self.update_to_v3() {
                     return Err(e)
                 }
             }
-            if old_version < 4 {
+            if old_version < 4 && new_version >= 4 {
                 if let Err(e) = self.update_to_v4() {
                     return Err(e)
                 }
             }
-            if old_version < 5 {
+            if old_version < 5 && new_version >= 5 {
                 if let Err(e) = self.update_to_v5() {
                     return Err(e)
                 }
             }
-            if old_version < 6 {
+            if old_version < 6 && new_version >= 6 {
                 if let Err(e) = self.update_to_v6() {
                     return Err(e)
                 }
             }
-            if old_version < 7 {
+            if old_version < 7 && new_version >= 7 {
                 if let Err(e) = self.update_to_v7() {
                     return Err(e)
                 }
+            }
+            if old_version < 8 && new_version >= 8 {
+                self.update_to_v8()?;
             }
         } else if new_version < old_version {
             return Err(DBError::DatabaseTooNew(String::from("database version is newer than our known version")))
         }
         return Ok(())
+    }
+
+    /// Stores each read's identifier type (chip or bib) and kind (reader or
+    /// manual), which were lost before, so manual bib reads uploaded as chip reads.
+    /// Existing reads keep the old values, chip and reader.
+    fn update_to_v8(&mut self) -> Result<(), DBError> {
+        let tx = self.conn.transaction().map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        for update in [
+            "ALTER TABLE chip_reads ADD COLUMN ident_type VARCHAR(10) NOT NULL DEFAULT 'chip';",
+            "ALTER TABLE chip_reads ADD COLUMN kind VARCHAR(10) NOT NULL DEFAULT 'reader';",
+        ] {
+            tx.execute(update, ()).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        }
+        tx.execute(
+            "INSERT INTO settings (setting, value) VALUES (?1, ?2);",
+            (DATABASE_VERSION_SETTING, "8")
+        ).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        tx.commit().map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        Ok(())
     }
 
     /// Adds read_uploads, which records each Remote API a read was sent to. Reads
@@ -461,6 +488,8 @@ impl SQLite {
                     reader VARCHAR(75),
                     rssi VARCHAR(10),
                     uploaded SMALLINT NOT NULL DEFAULT 0,
+                    ident_type VARCHAR(10) NOT NULL DEFAULT 'chip',
+                    kind VARCHAR(10) NOT NULL DEFAULT 'reader',
                     UNIQUE (chip, seconds, milliseconds) ON CONFLICT IGNORE
                 );",
                 READ_UPLOADS_TABLE,
@@ -674,8 +703,21 @@ impl super::Database for SQLite {
             _ => return Err(DBError::DataInsertionError(String::from("invalid kind specified")))
         }
         if api.id() > 0 {
+            // Pointing an API at another server (or account) means what was sent
+            // before doesn't count there.
+            let previous: Option<(String, String)> = self.conn.query_row(
+                "SELECT uri, token FROM results_api WHERE api_id=?1",
+                [api.id()],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            ).ok();
+            if let Some((uri, token)) = previous {
+                if uri != api.uri() || token != api.token() {
+                    self.conn.execute("DELETE FROM read_uploads WHERE api_id=?1", [api.id()])
+                        .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+                }
+            }
             match self.conn.execute(
-                "UPDATE results_api SET 
+                "UPDATE results_api SET
                         nickname=?1, 
                         kind=?2, 
                         token=?3, 
@@ -782,9 +824,11 @@ impl super::Database for SQLite {
                             antenna,
                             reader,
                             rssi,
-                            uploaded
-                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9);",
-                    (r.chip(), r.seconds(), r.milliseconds(), r.reader_seconds(), r.reader_milliseconds(), r.antenna(), r.reader(), r.rssi(), r.uploaded())
+                            uploaded,
+                            ident_type,
+                            kind
+                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);",
+                    (r.chip(), r.seconds(), r.milliseconds(), r.reader_seconds(), r.reader_milliseconds(), r.antenna(), r.reader(), r.rssi(), r.uploaded(), r.ident_type(), r.kind())
                 ) {
                     Ok(val) => count = count + val,
                     Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
@@ -799,26 +843,13 @@ impl super::Database for SQLite {
     }
 
     fn get_reads(&self, start: i64, end: i64) -> Result<Vec<read::Read>, DBError> {
-        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2;") {
+        let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS} FROM chip_reads WHERE seconds >= ?1 AND seconds <= ?2;")) {
             Ok(stmt) => stmt,
             Err(e) => return Err(DBError::ConnectionError(e.to_string()))
         };
         let results = match stmt.query_map(
             [start, end],
-            |row| {
-                Ok(read::Read::new(
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            }) {
+            read_from_row) {
                 Ok(r) => r,
                 Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
             };
@@ -835,26 +866,13 @@ impl super::Database for SQLite {
     }
 
     fn get_all_reads(&self) -> Result<Vec<read::Read>, DBError> {
-        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded FROM chip_reads;") {
+        let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS} FROM chip_reads;")) {
             Ok(stmt) => stmt,
             Err(e) => return Err(DBError::ConnectionError(e.to_string()))
         };
         let results = match stmt.query_map(
             [],
-            |row| {
-                Ok(read::Read::new(
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            }) {
+            read_from_row) {
                 Ok(r) => r,
                 Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
             };
@@ -896,26 +914,13 @@ impl super::Database for SQLite {
     }
 
     fn get_not_uploaded_reads(&self) -> Result<Vec<read::Read>, DBError> {       
-        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded FROM chip_reads WHERE uploaded=?1;") {
+        let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS} FROM chip_reads WHERE uploaded=?1;")) {
             Ok(stmt) => stmt,
             Err(e) => return Err(DBError::ConnectionError(e.to_string()))
         };
         let results = match stmt.query_map(
             [read::READ_UPLOADED_FALSE],
-            |row| {
-                Ok(read::Read::new(
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            }) {
+            read_from_row) {
                 Ok(r) => r,
                 Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
             };
@@ -967,30 +972,24 @@ impl super::Database for SQLite {
     }
 
     fn get_reads_not_uploaded_to(&self, api_id: i64, limit: usize) -> Result<Vec<read::Read>, DBError> {
-        let mut stmt = match self.conn.prepare("SELECT chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded
+        self.get_reads_not_uploaded_to_after(api_id, 0, limit)
+    }
+
+    fn get_reads_not_uploaded_to_after(&self, api_id: i64, after_id: i64, limit: usize) -> Result<Vec<read::Read>, DBError> {
+        // Starts at after_id on the primary key, so reads already dealt with aren't
+        // looked at again.
+        let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS}
                 FROM chip_reads c
-                WHERE NOT EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = c.chip_id AND u.api_id = ?1)
-                ORDER BY chip_id LIMIT ?2;") {
+                WHERE c.chip_id > ?2
+                AND NOT EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = c.chip_id AND u.api_id = ?1)
+                ORDER BY chip_id LIMIT ?3;")) {
             Ok(stmt) => stmt,
             Err(e) => return Err(DBError::ConnectionError(e.to_string()))
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let results = match stmt.query_map(
-            [api_id, limit],
-            |row| {
-                Ok(read::Read::new(
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            }) {
+            [api_id, after_id, limit],
+            read_from_row) {
                 Ok(r) => r,
                 Err(e) => return Err(DBError::DataRetrievalError(e.to_string()))
             };
