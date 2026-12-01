@@ -55,7 +55,9 @@ one) using an API key.
 For each Remote API with heartbeat turned on, portal sends a heartbeat as soon as it starts
 and then every minute: its name (or the API's device name), uptime, battery voltage and
 whether it's charging, upload errors, reader counts, whether it's reading, the chip type, and
-the CPU temperature in °C (left out when it can't be read).
+the CPU temperature in °C (left out when it can't be read). When portal is told to stop it sends
+one last heartbeat saying why (`stopping`: `shutdown`, `restart`, `update` or `quit`), so that can
+be told apart from a lost connection or a dead battery. A shutdown of the computer itself is `quit`.
 
 ### Notifications
 * **ntfy:** with ntfy turned on, portal posts to an ntfy topic when it starts and shuts down,
@@ -76,6 +78,10 @@ watch it.
 On portals with a battery monitor (I²C bus 1), portal reads the battery voltage and shows the
 level on the screen and in Chronokeep desktop. At 30% and again at 15% it warns connected
 clients, ntfy and the Remote API.
+
+The percentage is the share of runtime left, from measured full discharges with idle readers,
+averaged over the last 5 minutes. Above 90% the voltage barely changes, so treat that as nearly
+full. Readers that are reading draw more power, so expect it to read low then.
 
 The web page shows the temperature and battery in its header, green normally, amber from the
 first warning level and red from the second, and lists those levels when you hover over them.

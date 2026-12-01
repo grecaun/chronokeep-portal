@@ -25,6 +25,9 @@ pub const INTERVAL: Duration = Duration::from_secs(60);
 /// Per-request timeout. Kept short so stopping never waits long on a slow API.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Per-request timeout for the last heartbeat, so a dead network hardly delays stopping.
+const FINAL_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Tells the heartbeat thread to stop. Waiting on it wakes immediately when
 /// stopped, so the thread never sleeps through a stop or spins while waiting.
 #[derive(Default)]
@@ -89,6 +92,13 @@ impl Heartbeat {
         self.signal.stop();
     }
 
+    /// Sends the last heartbeats on a new thread. Call once `run` has returned, so a normal
+    /// heartbeat can't follow and hide why portal stopped.
+    pub fn finish(&self, reason: &'static str) -> JoinHandle<()> {
+        let beats = self.build();
+        thread::spawn(move || send_final(beats, reason))
+    }
+
     pub fn running(&self) -> bool {
         !self.signal.is_stopped()
     }
@@ -129,6 +139,7 @@ impl Heartbeat {
             reading,
             chip_type,
             temperature,
+            stopping: None,
         }
     }
 
@@ -156,6 +167,23 @@ impl Heartbeat {
         let this = self.clone();
         run_loop(&self.signal, INTERVAL, move || this.build());
         println!("Heartbeat thread stopping.");
+    }
+}
+
+/// Sends each API its last heartbeat, saying why portal is stopping. The APIs are sent to at the
+/// same time, so this takes at most about FINAL_TIMEOUT however many there are.
+pub(crate) fn send_final(beats: Vec<(Api, HeartbeatState)>, reason: &'static str) {
+    let threads: Vec<JoinHandle<()>> = beats.into_iter().map(|(api, mut hb)| thread::spawn(move || {
+        hb.stopping = Some(reason);
+        let result = remote_util::http_client(FINAL_TIMEOUT)
+            .map_err(|e| e.to_string())
+            .and_then(|client| send(&client, &api, &hb));
+        if let Err(e) = result {
+            println!("Error sending last heartbeat to {}: {e}", api.nickname());
+        }
+    })).collect();
+    for t in threads {
+        _ = t.join();
     }
 }
 

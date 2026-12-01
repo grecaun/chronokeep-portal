@@ -439,6 +439,14 @@ pub fn control_loop(
     // most one request already in progress.
     heartbeat.stop();
     _ = heartbeat_thread.join();
+    // Then one last one saying why, unless the program is stopping because something broke.
+    let requested = keepalive.lock().map(|ka| !*ka).unwrap_or(false);
+    if let (true, Ok(action)) = (requested, control.lock().map(|c| c.exit_action)) {
+        let last = heartbeat.finish(action.reason());
+        if let Ok(mut j) = joiners.lock() {
+            j.push(last);
+        }
+    }
     if uploader.running() {
         uploader.stop();
     }

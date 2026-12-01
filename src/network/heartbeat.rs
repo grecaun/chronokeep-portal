@@ -35,4 +35,7 @@ pub struct HeartbeatState {
     /// The CPU temperature in °C. Left out when it can't be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// Why portal is stopping; only in its last heartbeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<&'static str>,
 }

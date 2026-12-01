@@ -16,19 +16,17 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ina219::address::Address;
 use ina219::SyncIna219;
 use rppal::i2c::I2c;
 use chrono::{DateTime, Local};
 
-use crate::{control::{Control, BATTERY_CRITICAL_PERCENT, BATTERY_LOW_PERCENT, socket::notifications::APINotification}, sqlite, notifier};
+use crate::{battery_level::{Estimator, Level}, control::{Control, BATTERY_CRITICAL_PERCENT, BATTERY_LOW_PERCENT, socket::notifications::APINotification}, sqlite, notifier};
 
 pub const BATT_SLEEP_MILLISEC: u64 = 300;
-pub const BATT_VOLTAGE_COUNT: usize = 15;
 
 pub struct Checker {
     keepalive: Arc<Mutex<bool>>,
@@ -38,7 +36,7 @@ pub struct Checker {
     sqlite: Arc<Mutex<sqlite::SQLite>>,
     last_low: u64,
     last_crit: u64,
-    historical_voltages: VecDeque<usize>,
+    estimator: Estimator,
 }
 
 impl Checker {
@@ -57,7 +55,7 @@ impl Checker {
             sqlite,
             last_low: 0,
             last_crit: 0,
-            historical_voltages: VecDeque::with_capacity(BATT_VOLTAGE_COUNT),
+            estimator: Estimator::default(),
         }
     }
 
@@ -115,37 +113,7 @@ impl Checker {
     }
 
     fn set_percentage(&mut self, voltage: u16) {
-        while self.historical_voltages.len() >= BATT_VOLTAGE_COUNT {
-            _ = self.historical_voltages.pop_front();
-        }
-        _ = self.historical_voltages.push_back(voltage as usize);
-        let average_voltage: usize = self.historical_voltages.iter().sum::<usize>() / self.historical_voltages.len();
-        // Voltage is in mV
-        // CHG  -- >  13800
-        // 100% -- >  13550
-        //  90% -- >  13180
-        //  80% -- >  13170
-        //  70% -- >  13160
-        //  60% -- >  13150
-        //  50% -- >  13100
-        //  40% -- >  13050
-        //  30% -- >  13030
-        //  20% -- >  13010
-        //  10% -- >  12990
-        //   0% -- <= 12990
-        // Discharge is (mostly) linear from 90% to 20%. 100% to 90% is drastic. 10% -> 0% is...
-        let percentage: u8 = if average_voltage > 13800 { 
-            // charging will be considered anything above 110%
-            150
-        } else if average_voltage >= 13660 { // 100% (ish)
-            100
-        } else if average_voltage >= 13180 { //  90% -> 100% -- 480 / 48 -> 10%
-            90 + ((average_voltage - 13180) / 48) as u8
-        } else if average_voltage >= 12990 { //  10% ->  90% -- 190 * 1000 / 2375 -> 80%
-            10 + ((average_voltage - 12990) * 1000 / 2375) as u8
-        } else {
-            0
-        };
+        let Level { percent: percentage, voltage: average_voltage } = self.estimator.update(voltage, Instant::now());
         let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(t) => { t.as_secs() }
             Err(_) => { 0 }

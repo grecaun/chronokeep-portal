@@ -39,6 +39,16 @@ pub enum ExitAction {
 }
 
 impl ExitAction {
+    /// How Chronokeep Remote is told about this action, in the last heartbeat.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ExitAction::Quit => "quit",
+            ExitAction::Shutdown => "shutdown",
+            ExitAction::Restart => "restart",
+            ExitAction::Update => "update",
+        }
+    }
+
     /// The OS command to run for this action on Linux, or None when there's
     /// nothing to run. `update_script` is the PORTAL_UPDATE_SCRIPT value.
     pub fn command(self, update_script: Option<String>) -> Result<Option<(String, Vec<String>)>, String> {

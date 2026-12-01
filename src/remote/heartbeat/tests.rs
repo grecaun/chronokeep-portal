@@ -72,6 +72,7 @@ fn beat() -> HeartbeatState {
         reading: true,
         chip_type: String::from("DEC"),
         temperature: Some(54.5),
+        stopping: None,
     }
 }
 
@@ -194,4 +195,29 @@ fn stop_signal_wait() {
     signal.stop();
     assert!(signal.is_stopped());
     assert!(signal.wait_until(Instant::now() + Duration::from_secs(60)), "returns at once once stopped");
+}
+
+#[test]
+fn only_the_last_heartbeat_says_why() {
+    let (url, rx) = fake_remote(200, "");
+    let a = api(api::API_TYPE_CHRONOKEEP_REMOTE, &url, true, "");
+    send(&client(), &a, &beat()).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().body.get("stopping").is_none());
+    let (url2, rx2) = fake_remote(200, "");
+    let b = api(api::API_TYPE_CHRONOKEEP_REMOTE, &url2, true, "");
+    send_final(vec![(a, beat()), (b, beat())], "shutdown");
+    for r in [rx, rx2] {
+        assert_eq!(r.recv_timeout(Duration::from_secs(5)).unwrap().body["stopping"], "shutdown");
+    }
+}
+
+#[test]
+fn last_heartbeat_gives_up_quickly() {
+    // Accepts connections but never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    let a = api(api::API_TYPE_CHRONOKEEP_REMOTE, &url, true, "");
+    let begin = Instant::now();
+    send_final(vec![(a.clone(), beat()), (a.clone(), beat()), (a, beat())], "quit");
+    assert!(begin.elapsed() < FINAL_TIMEOUT + Duration::from_secs(2), "took {:?}", begin.elapsed());
 }

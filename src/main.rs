@@ -45,6 +45,8 @@ pub mod notifier;
 pub mod web;
 #[cfg(target_os = "linux")]
 pub mod battery;
+#[cfg(any(target_os = "linux", test))]
+pub mod battery_level;
 pub mod temperature;
 
 fn main() {
