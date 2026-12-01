@@ -19,6 +19,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Built-in web page for controlling the portal from a browser.
 //!
 //! * `GET /`               the page (one self-contained HTML file, works offline)
+//! * `GET /favicon.ico`, `/icon-192.png`, `/apple-touch-icon.png`   the page's icons
 //! * `GET /api/info`       portal name, version, platform and uptime
 //! * `GET /api/time`       this computer's clock (Unix milliseconds)
 //! * `GET /api/status`     the CPU temperature and battery level, each null when the portal
@@ -55,6 +56,9 @@ pub const WEB_PORT_ENV: &str = "PORTAL_WEB_PORT";
 pub const WEB_ADDRESS_ENV: &str = "PORTAL_WEB_ADDRESS";
 
 const PAGE: &str = include_str!("web/index.html");
+const FAVICON: &[u8] = include_bytes!("web/icons/favicon.ico");
+const ICON_192: &[u8] = include_bytes!("web/icons/icon-192.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("web/icons/apple-touch-icon.png");
 const MAX_BODY: u64 = 1024 * 1024;
 const EVENT_PING: Duration = Duration::from_secs(15);
 /// How long a command may take before the page is told it's still running.
@@ -526,6 +530,27 @@ fn json_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(header("Cache-Control", "no-store"))
 }
 
+/// Finds one of the page's icons.
+/// `path` is the path the browser asked for. Returns the icon's content type and
+/// data, or None if the path isn't an icon.
+fn icon(path: &str) -> Option<(&'static str, &'static [u8])> {
+    let mut output: Option<(&'static str, &'static [u8])> = None;
+    match path {
+        "/favicon.ico" => {
+            output = Some(("image/x-icon", FAVICON));
+        },
+        "/icon-192.png" => {
+            output = Some(("image/png", ICON_192));
+        },
+        // some iOS versions ask for the precomposed name on their own
+        "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png" => {
+            output = Some(("image/png", APPLE_TOUCH_ICON));
+        },
+        _ => {},
+    }
+    output
+}
+
 fn handle(mut req: Request, hub: &Hub) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
@@ -570,6 +595,14 @@ fn handle(mut req: Request, hub: &Hub) {
                 }
             }
         }
+        (Method::Get, _) => match icon(path) {
+            Some((kind, data)) => req.respond(
+                Response::from_data(data)
+                    .with_header(header("Content-Type", kind))
+                    .with_header(header("Cache-Control", "max-age=86400")),
+            ),
+            None => req.respond(Response::from_string("not found").with_status_code(404)),
+        },
         _ => req.respond(Response::from_string("not found").with_status_code(404)),
     };
     if let Err(e) = result {

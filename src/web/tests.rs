@@ -20,6 +20,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use serde_json::Value;
 
+mod icons;
 mod requests;
 mod messages;
 mod commands;
