@@ -111,6 +111,33 @@ pub fn restore_readers_and_apis(sqlite: &mut crate::database::sqlite::SQLite, ba
     }
 }
 
+/// A backup of everything saved in `sqlite`: settings, readers and APIs.
+pub fn from_database(sqlite: &mut crate::database::sqlite::SQLite) -> Result<Backup, crate::database::DBError> {
+    use crate::database::Database;
+    let control = crate::control::Control::new(sqlite)?;
+    let readers = sqlite.get_readers()?;
+    let api = sqlite.get_apis()?;
+    Ok(Backup {
+        name: control.name,
+        read_window: control.read_window,
+        chip_type: control.chip_type,
+        play_sound: control.play_sound,
+        volume: control.volume,
+        voice: control.sound_board.get_voice(),
+        auto_remote: control.auto_remote,
+        upload_interval: control.upload_interval,
+        ntfy_url: control.ntfy_url,
+        ntfy_user: control.ntfy_user,
+        ntfy_pass: control.ntfy_pass,
+        ntfy_topic: control.ntfy_topic,
+        enable_ntfy: control.enable_ntfy,
+        screen_type: Some(control.screen_type),
+        beep_ignore: Some(control.beep_ignore),
+        readers,
+        api,
+    })
+}
+
 /// Saves the backup's settings to `sqlite`. A setting the backup doesn't have keeps
 /// what's there.
 pub fn restore_settings(sqlite: &mut crate::database::sqlite::SQLite, backup: &Backup) {

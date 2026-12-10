@@ -24,7 +24,6 @@ use dotenv::dotenv;
 use crate::database::sqlite;
 use crate::database::Database;
 use crate::objects::backup;
-use crate::objects::backup::Backup;
 
 pub mod control;
 pub mod defaults;
@@ -105,30 +104,13 @@ fn main() {
     // Returns once every thread has stopped and all reads are saved.
     control::socket::control_loop(sqlite.clone(), &control, keepalive.clone(), quick);
     let exit_action = control.lock().map(|c| c.exit_action).unwrap_or_default();
+    // A database error here only skips the backup. Before, it panicked, and the
+    // shutdown, restart or update asked for never ran.
     if let Ok(mut sq) = sqlite.lock() {
-        let control: control::Control = control::Control::new(&mut sq).unwrap();
-        let readers = sq.get_readers().unwrap();
-        let api = sq.get_apis().unwrap();
-        let backup = Backup{
-            name: control.name,
-            read_window: control.read_window,
-            chip_type: control.chip_type,
-            play_sound: control.play_sound,
-            volume: control.volume,
-            voice: control.sound_board.get_voice(),
-            auto_remote: control.auto_remote,
-            upload_interval: control.upload_interval,
-            ntfy_url: control.ntfy_url,
-            ntfy_user: control.ntfy_user,
-            ntfy_pass: control.ntfy_pass,
-            ntfy_topic: control.ntfy_topic,
-            enable_ntfy: control.enable_ntfy,
-            screen_type: Some(control.screen_type),
-            beep_ignore: Some(control.beep_ignore),
-            readers,
-            api
-        };
-        backup::save_backup(&backup, None);
+        match backup::from_database(&mut sq) {
+            Ok(backup) => backup::save_backup(&backup, None),
+            Err(e) => println!("Unable to make a backup: {e}"),
+        }
     }
     println!("Goodbye!");
     // The only place the shutdown sound plays, and it plays at most once.

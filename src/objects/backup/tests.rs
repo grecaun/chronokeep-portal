@@ -126,3 +126,33 @@ fn a_saved_backup_reads_back_the_same() {
     assert_eq!(back.readers.len(), 2);
     assert_eq!(back.api.len(), 2);
 }
+
+#[test]
+fn a_backup_from_the_database_restores_the_same_portal() {
+    let from = "./test_backup_from_db.sqlite";
+    let to = "./test_backup_from_db_restored.sqlite";
+    let mut sq = setup_tests(from);
+    restore_readers_and_apis(&mut sq, &backup());
+    let mut b = backup();
+    b.ntfy_topic = String::from("finish-line");
+    restore_settings(&mut sq, &b);
+    let made = from_database(&mut sq).unwrap();
+    assert_eq!((made.name.as_str(), made.read_window, made.ntfy_topic.as_str()), ("Portal", 25, "finish-line"));
+    assert_eq!((made.readers.len(), made.api.len()), (2, 2));
+
+    let mut restored = setup_tests(to);
+    restore_readers_and_apis(&mut restored, &made);
+    restore_settings(&mut restored, &made);
+    let again = from_database(&mut restored).unwrap();
+    let addresses = |b: &Backup| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = b.api.iter().map(|a| (a.nickname().to_string(), a.uri().to_string())).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(addresses(&again), addresses(&made));
+    assert_eq!((again.name, again.ntfy_topic, again.readers.len()), (made.name, made.ntfy_topic, 2));
+    drop(sq);
+    drop(restored);
+    _ = std::fs::remove_file(from);
+    _ = std::fs::remove_file(to);
+}
