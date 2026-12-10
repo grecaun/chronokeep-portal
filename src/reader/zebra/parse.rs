@@ -304,7 +304,10 @@ fn tag_report_data(buf: &[u8], portal_time: u128) -> Result<Option<TagData>, &'s
         match param.kind {
             pt::EPC_96 => {
                 // type (1), EPC (12)
-                data.tag = d[1..13].iter().fold(0u128, |acc, b| (acc << 8) | *b as u128);
+                // Checked, since a malformed TLV parameter with this number (TLV numbers
+                // start at 128) could be shorter, and indexing it panicked the reader thread.
+                let epc = d.get(1..13).ok_or("epc 96 cut short")?;
+                data.tag = epc.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128);
                 epc_found = true;
             },
             pt::EPC_DATA => {

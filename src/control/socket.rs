@@ -435,6 +435,8 @@ pub fn control_loop(
     let date_time: DateTime<Local> = SystemTime::now().into();
     notifier.send_notification(notifier::Notification::Shutdown, format!("{}", date_time.format("%Y/%m/%d %T")));
     notifier.send_remote_notification(APINotification::ShuttingDown, &sqlite);
+    // The notifier sends everything queued, these included, then stops.
+    notifier.stop();
     // Stop heartbeats so none go out while shutting down. This waits for at
     // most one request already in progress.
     heartbeat.stop();
@@ -578,6 +580,58 @@ fn push_received(pending: &mut Vec<u8>, buffer: &mut String, data: &[u8]) {
     }
 }
 
+/// Ok if a command ran and exited successfully, otherwise an error saying why.
+pub(crate) fn command_succeeded(result: std::io::Result<std::process::ExitStatus>) -> Result<(), String> {
+    match result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("command failed ({status})")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The id to save a reader under: `id` if it has one, otherwise that of a listed reader
+/// with the same name (ignoring case), so adding a reader again updates it. Before, that
+/// added a second row when the case differed (the database's names are case-sensitive),
+/// and replaced the row with a new id the list didn't know when it didn't.
+pub(crate) fn reader_id_for_save(u_readers: &[reader::Reader], id: i64, name: &str) -> i64 {
+    if id > 0 {
+        return id;
+    }
+    u_readers.iter().find(|r| r.nickname().eq_ignore_ascii_case(name.trim())).map(|r| r.id()).unwrap_or(0)
+}
+
+/// Puts a reader just saved to the database (with id `saved_id`) into the reader list.
+/// The listed reader with its id is updated in place, keeping its connection; otherwise
+/// `saved` is added, with the saved id.
+pub(crate) fn apply_saved_reader(u_readers: &mut Vec<reader::Reader>, mut saved: reader::Reader, saved_id: i64) {
+    let old_id = if saved.id() > 0 { saved.id() } else { saved_id };
+    // Any other reader with exactly this name was replaced in the database (names are
+    // unique there), so it goes too, stopped first so it can't keep reading unseen.
+    for ix in (0..u_readers.len()).rev() {
+        let r = &u_readers[ix];
+        if r.id() != old_id && r.id() != saved_id && r.nickname() == saved.nickname() {
+            let mut gone = u_readers.remove(ix);
+            _ = gone.disconnect();
+        }
+    }
+    let found = u_readers.iter().position(|x| x.id() == old_id);
+    match found {
+        Some(ix) => {
+            let mut existing = u_readers.remove(ix);
+            existing.set_id(saved_id);
+            existing.set_nickname(String::from(saved.nickname()));
+            existing.set_ip_address(String::from(saved.ip_address()));
+            existing.set_port(saved.port());
+            existing.set_auto_connect(saved.auto_connect());
+            u_readers.push(existing);
+        },
+        None => {
+            saved.set_id(saved_id);
+            u_readers.push(saved);
+        }
+    }
+}
+
 /// Reads to send for a manual upload: those with a read time (Unix seconds)
 /// between `start` and `end` inclusive, either of which may be left open, and
 /// from `reader_name` only (ignoring case) if one is given.
@@ -600,7 +654,30 @@ pub(crate) fn reads_for_manual_upload(
 /// Finds the index of the last byte of the first JSON object in `buffer` (or of
 /// the newline right after it). Returns the last index if the object isn't complete.
 /// Braces inside strings (names, API keys, passwords) don't count.
+#[cfg(test)]
 fn find_json_end(buffer: &String) -> usize {
+    complete_json_end(buffer).unwrap_or(buffer.len().saturating_sub(1))
+}
+
+/// Takes the next whole message off the front of `buffer`, or returns None if the
+/// message there isn't complete yet. Text with no message start in it is dropped, so
+/// stray bytes can't pile up. Before, a complete message that didn't parse (one this
+/// portal doesn't know, say) was put back to wait for more, so the client heard
+/// nothing about it until it sent something else.
+fn take_message(buffer: &mut String) -> Option<String> {
+    match complete_json_end(buffer) {
+        Some(end) => Some(buffer.drain(..=end).collect()),
+        None => {
+            if !buffer.contains(JSON_START_CHAR) {
+                buffer.clear();
+            }
+            None
+        }
+    }
+}
+
+/// Like find_json_end, but None if the first object in `buffer` isn't complete.
+fn complete_json_end(buffer: &str) -> Option<usize> {
     let chars = buffer.as_bytes();
     let mut depth: usize = 0;
     let mut started = false;
@@ -633,13 +710,13 @@ fn find_json_end(buffer: &String) -> usize {
             depth -= 1;
             if depth == 0 {
                 if ix + 1 < chars.len() && chars[ix + 1] == '\n' as u8 {
-                    return ix + 1;
+                    return Some(ix + 1);
                 }
-                return ix;
+                return Some(ix);
             }
         }
     }
-    chars.len().saturating_sub(1)
+    None
 }
 
 fn handle_stream(
@@ -706,14 +783,7 @@ fn handle_stream(
             };
             push_received(&mut pending_bytes, &mut buffer, &data[0..size]);
         }
-        while buffer.len() > 0
-        {
-            // custom parse //
-            let mut newline = find_json_end(&buffer);
-            if newline < buffer.len() {
-                newline += 1;
-            }
-            let single_line: String = buffer.drain(..newline).collect();
+        while let Some(single_line) = take_message(&mut buffer) {
             let cmd: requests::Request = match parse_request(&single_line) {
                 Ok(data) => {
                     match data {
@@ -726,12 +796,7 @@ fn handle_stream(
                     data
                 },
                 Err(e) => {
-                    if buffer.len() == 0 {
-                        buffer.push_str(&single_line);
-                        break;
-                    } else {
-                        println!("Error deserializing request. {e}");
-                    }
+                    println!("Error deserializing request. {e}");
                     requests::Request::Unknown
                 },
             };
@@ -797,6 +862,13 @@ fn handle_stream(
                                     if auto_connect == true {
                                         loc_ac = reader::AUTO_CONNECT_TRUE
                                     }
+                                    // Saved with the port it will use, so the database and the
+                                    // reader list agree (before, only an edited reader got it).
+                                    let port = if port < 100 {zebra::DEFAULT_ZEBRA_PORT} else {port};
+                                    let id = match readers.lock() {
+                                        Ok(u_readers) => reader_id_for_save(&u_readers, id, &name),
+                                        Err(_) => id,
+                                    };
                                     match reader::Reader::new_no_repeaters(
                                         id,
                                         kind,
@@ -806,25 +878,11 @@ fn handle_stream(
                                         loc_ac,
                                     ) {
                                         Ok(reader) => {
-                                            let port = if port < 100 {zebra::DEFAULT_ZEBRA_PORT} else {port};
-                                            let mut tmp = reader;
+                                            let tmp = reader;
                                             match sq.save_reader(&tmp) {
                                                 Ok(val) => {
                                                     if let Ok(mut u_readers) = readers.lock() {
-                                                        match u_readers.iter().position(|x| x.id() == tmp.id() || x.nickname().eq_ignore_ascii_case(tmp.nickname())) {
-                                                            Some(ix) => {
-                                                                let mut itmp = u_readers.remove(ix);
-                                                                itmp.set_nickname(String::from(tmp.nickname()));
-                                                                itmp.set_ip_address(String::from(tmp.ip_address()));
-                                                                itmp.set_port(port);
-                                                                itmp.set_auto_connect(tmp.auto_connect());
-                                                                u_readers.push(itmp);
-                                                            },
-                                                            None => {
-                                                                tmp.set_id(val);
-                                                                u_readers.push(tmp);
-                                                            }
-                                                        }
+                                                        apply_saved_reader(&mut u_readers, tmp, val);
                                                         let clients = crate::control::client::connected(&control_sockets);
                                                         if clients.is_empty() {
                                                             no_error = write_reader_list(&client, &*u_readers);
@@ -873,12 +931,11 @@ fn handle_stream(
                                     if let Ok(mut u_readers) = readers.lock() {
                                         match sq.delete_reader(&id) {
                                             Ok(_) => {
-                                                match u_readers.iter().position(|x| x.id() == id) {
-                                                    Some(ix) => {
-                                                        u_readers.remove(ix);
-                                                        ()
-                                                    },
-                                                    None => {},
+                                                if let Some(ix) = u_readers.iter().position(|x| x.id() == id) {
+                                                    // Stopped first: before, a connected reader kept
+                                                    // reading with no way left to stop it.
+                                                    let mut gone = u_readers.remove(ix);
+                                                    _ = gone.disconnect();
                                                 }
                                             },
                                             Err(e) => {
@@ -934,6 +991,9 @@ fn handle_stream(
                                                     readers.clone(),
                                                 ) {
                                                     Ok(mut reader) => {
+                                                        // So its reads wake auto upload, as with every other way of
+                                                        // starting a reader (before, these waited for the interval).
+                                                        reader.set_uploader(uploader.clone());
                                                         let reconnector = Reconnector::new(
                                                             readers.clone(),
                                                             joiners.clone(),
@@ -1702,9 +1762,11 @@ fn handle_stream(
                 requests::Request::TimeSet { time } => {
                     match std::env::consts::OS {
                         "linux" => {
-                            match std::process::Command::new("sudo").arg("date").arg(format!("--set={time}")).status() {
+                            // A command that runs but fails (say, a time date can't read) is an
+                            // error too; before, only one that couldn't start was.
+                            match command_succeeded(std::process::Command::new("sudo").arg("date").arg(format!("--set={time}")).status()) {
                                 Ok(_) => {
-                                    match std::process::Command::new("sudo").arg("hwclock").arg("-w").status() {
+                                    match command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
                                         Ok(_) => {
                                             // Update last_received_at so the socket doesn't auto close if we jump to the future.
                                             last_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();

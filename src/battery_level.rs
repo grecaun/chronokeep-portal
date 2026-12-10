@@ -106,5 +106,54 @@ impl Estimator {
     }
 }
 
+/// A warning is sent again only once the battery has come back this many percent above
+/// where it was sent, or the portal is charging, so hovering around a threshold doesn't
+/// send a stream of them.
+pub const REARM_PERCENT: u8 = 5;
+
+/// What the battery warning says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    Low,
+    Critical,
+}
+
+/// Decides when to warn about the battery: once each time it's at or below
+/// BATTERY_LOW_PERCENT or BATTERY_CRITICAL_PERCENT, however it got there. Before, a
+/// warning was sent only when the level crossed a threshold from above, so a portal
+/// started on a low battery never warned, and a drop straight past both thresholds only
+/// said Low.
+#[derive(Default, Debug)]
+pub struct Alerts {
+    low_sent: bool,
+    critical_sent: bool,
+}
+
+impl Alerts {
+    /// Takes the latest percentage and returns the warning to send, if any.
+    pub fn update(&mut self, percent: u8) -> Option<Alert> {
+        use crate::control::{BATTERY_CHARGING_PERCENT, BATTERY_CRITICAL_PERCENT, BATTERY_LOW_PERCENT};
+        if percent > BATTERY_CHARGING_PERCENT || percent > BATTERY_LOW_PERCENT.saturating_add(REARM_PERCENT) {
+            self.low_sent = false;
+            self.critical_sent = false;
+            return None;
+        }
+        if percent > BATTERY_CRITICAL_PERCENT.saturating_add(REARM_PERCENT) {
+            self.critical_sent = false;
+        }
+        if percent <= BATTERY_CRITICAL_PERCENT && !self.critical_sent {
+            // Critical covers low too, so don't send that on the way back up.
+            self.critical_sent = true;
+            self.low_sent = true;
+            return Some(Alert::Critical);
+        }
+        if percent <= BATTERY_LOW_PERCENT && !self.low_sent {
+            self.low_sent = true;
+            return Some(Alert::Low);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests;

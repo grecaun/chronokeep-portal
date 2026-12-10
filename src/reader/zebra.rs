@@ -125,11 +125,15 @@ pub fn connect(
                 Ok(_) => {},
                 Err(e) => println!("unexpected error setting write timeout on tcp stream: {e}")
             }
-            // Set reader status to Initial connection state. The first request goes
-            // out once the reader says it accepted the connection.
-            if let Ok(mut con) = reader.status.lock() {
-                *con = ReaderStatus::ConnectingKeepalive;
-            }
+            // This connection gets its own stop flag and status. Before, it reused the
+            // last connection's, so after a disconnect (which clears the flag) the new
+            // reading thread stopped straight away: the reconnector gave up after one
+            // timed out attempt, and Start All couldn't restart a reader stopped on its
+            // own. Fresh ones also keep a thread still finishing from writing over this
+            // connection's status.
+            reader.keepalive = Arc::new(sync::Mutex::new(true));
+            // The first request goes out once the reader says it accepted the connection.
+            reader.status = Arc::new(sync::Mutex::new(ReaderStatus::ConnectingKeepalive));
             if let Ok(mut retries) = reader.status_retries.lock() {
                 *retries = 0;
             }

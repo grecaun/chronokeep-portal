@@ -133,6 +133,69 @@ fn a_turned_off_api_gets_no_notifications() {
     _ = fs::remove_file(path);
 }
 
+/// A pretend Remote API that answers 200 to everything. Returns its URL and the request
+/// line of each request it got.
+fn fake_api() -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let t_got = got.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            _ = reader.read_exact(&mut body);
+            t_got.lock().unwrap().push(String::from(first.trim()));
+            _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (url, got)
+}
+
+#[test]
+fn notifications_queued_while_stopping_are_still_sent() {
+    // Before, the notifier stopped as soon as portal began stopping, so the "shutting
+    // down" notification queued after that was never sent.
+    let path = "./test_notifier_stop_sends.sqlite";
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let (url, got) = fake_api();
+    let api = Api::new(1, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("k"), url, true, false, String::new());
+    let control = Control::new(&mut sqlite.lock().unwrap()).unwrap();
+    let keepalive = Arc::new(Mutex::new(false));
+    let notifier = Notifier::new(keepalive, Arc::new(Mutex::new(control)));
+    let mut runner = notifier.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        runner.run();
+        _ = done_tx.send(());
+    });
+    // Portal is already stopping; the old notifier would have finished by now.
+    std::thread::sleep(Duration::from_millis(200));
+    notifier.send_api_notification(&api, APINotification::ShuttingDown);
+    notifier.stop();
+    done_rx.recv_timeout(Duration::from_secs(10)).expect("the notifier stopped");
+    assert_eq!(*got.lock().unwrap(), ["POST /notifications/save HTTP/1.1"]);
+    drop(sqlite);
+    _ = fs::remove_file(path);
+}
+
 #[test]
 fn an_api_key_that_cannot_be_sent_is_skipped_not_a_panic() {
     assert!(construct_api_headers("key\nwith newline").is_none());

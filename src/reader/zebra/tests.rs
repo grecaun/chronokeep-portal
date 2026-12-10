@@ -339,3 +339,54 @@ fn reconnecting_stops_once_stopping() {
         assert!(!may_reconnect(&status));
     }
 }
+
+#[test]
+fn a_reader_can_connect_again_after_a_disconnect() {
+    // Before, a new connection reused the stop flag the disconnect had cleared, so its
+    // thread stopped straight away: the reconnector gave up after one timed out attempt,
+    // and Start All couldn't restart a reader that had been stopped on its own.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // A pretend reader that takes every connection and says nothing.
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(s) => held.push(s),
+                Err(_) => break,
+            }
+        }
+    });
+    let path = "./test_zebra_connect_again.sqlite";
+    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    let control = Arc::new(Mutex::new(control::Control::new(&mut sq).unwrap()));
+    let sqlite = Arc::new(Mutex::new(sq));
+    let saver = Arc::new(processor::ReadSaver::new(sqlite.clone()));
+    let sound = Arc::new(SoundNotifier::new());
+    let notifier = notifier::Notifier::new(Arc::new(Mutex::new(true)), control.clone());
+    let mut reader = super::super::Reader::new_no_repeaters(1, String::from(super::super::READER_KIND_ZEBRA), String::from("Finish"), String::from("127.0.0.1"), port, 0).unwrap();
+
+    let first = connect(&mut reader, &sqlite, &control, &saver, sound.clone(), None, notifier.clone()).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    _ = reader.disconnect();
+    // Straight away, as the reconnector and Start All do.
+    let second = connect(&mut reader, &sqlite, &control, &saver, sound.clone(), None, notifier.clone()).unwrap();
+
+    let begin = Instant::now();
+    while !first.is_finished() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "the first connection's thread stopped");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(!second.is_finished(), "the new connection keeps going");
+    assert_ne!(*reader.status.lock().unwrap(), ReaderStatus::Disconnected, "the first thread finishing didn't mark the new one disconnected");
+
+    _ = reader.disconnect();
+    let begin = Instant::now();
+    while !second.is_finished() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "the second connection's thread stopped");
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}

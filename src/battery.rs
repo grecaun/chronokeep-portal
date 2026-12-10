@@ -24,7 +24,7 @@ use ina219::SyncIna219;
 use rppal::i2c::I2c;
 use chrono::{DateTime, Local};
 
-use crate::{battery_level::{Estimator, Level}, control::{Control, BATTERY_CRITICAL_PERCENT, BATTERY_LOW_PERCENT, socket::notifications::APINotification}, sqlite, notifier};
+use crate::{battery_level::{Alert, Alerts, Estimator, Level}, control::{Control, socket::notifications::APINotification}, sqlite, notifier};
 
 pub const BATT_SLEEP_MILLISEC: u64 = 300;
 
@@ -34,9 +34,8 @@ pub struct Checker {
     notifier: notifier::Notifier,
     control_sockets: crate::control::client::ControlSockets,
     sqlite: Arc<Mutex<sqlite::SQLite>>,
-    last_low: u64,
-    last_crit: u64,
     estimator: Estimator,
+    alerts: Alerts,
 }
 
 impl Checker {
@@ -53,9 +52,8 @@ impl Checker {
             notifier,
             control_sockets,
             sqlite,
-            last_low: 0,
-            last_crit: 0,
             estimator: Estimator::default(),
+            alerts: Alerts::default(),
         }
     }
 
@@ -121,22 +119,22 @@ impl Checker {
         if now % 30 == 0 {
             eprintln!("{} {}% {}mV -- {}mV", now, percentage, average_voltage, voltage);
         }
-        let mut batt = 0;
         if let Ok(mut control) = self.control.lock() {
-            batt = control.battery;
             control.battery = percentage;
             control.battery_voltage = format!("{}", average_voltage);
         }
-        if batt > BATTERY_LOW_PERCENT && percentage <= BATTERY_LOW_PERCENT && now > self.last_low + 60 {
-            let date_time: DateTime<Local> = SystemTime::now().into();
-            self.notifier.send_notification(notifier::Notification::BatteryLow, format!("{}", date_time.format("%Y/%m/%d %T")));
-            self.send_notification(APINotification::BatteryLow);
-            self.last_low = now;
-        } else if batt > BATTERY_CRITICAL_PERCENT && percentage <= BATTERY_CRITICAL_PERCENT && now > self.last_crit + 60 {
-            let date_time: DateTime<Local> = SystemTime::now().into();
-            self.notifier.send_notification(notifier::Notification::BatteryCritical, format!("{}", date_time.format("%Y/%m/%d %T")));
-            self.send_notification(APINotification::BatteryCritical);
-            self.last_crit = now;
+        let date_time: DateTime<Local> = SystemTime::now().into();
+        let time = format!("{}", date_time.format("%Y/%m/%d %T"));
+        match self.alerts.update(percentage) {
+            Some(Alert::Low) => {
+                self.notifier.send_notification(notifier::Notification::BatteryLow, time);
+                self.send_notification(APINotification::BatteryLow);
+            },
+            Some(Alert::Critical) => {
+                self.notifier.send_notification(notifier::Notification::BatteryCritical, time);
+                self.send_notification(APINotification::BatteryCritical);
+            },
+            None => {},
         }
     }
 

@@ -247,3 +247,13 @@ fn held_reads_are_restamped_with_when_they_were_seen() {
     assert_eq!(tags[1].portal_time, arrived);
     assert_eq!(tags[2].portal_time, arrived);
 }
+
+#[test]
+fn a_short_tlv_numbered_like_epc_96_is_an_error_not_a_panic() {
+    // TagReportData (240, length 8) holding a 4 byte TLV parameter numbered 13, the
+    // number EPC-96 has as a TV parameter.
+    let body = [0x00, 0xF0, 0x00, 0x08, 0x00, 0x0D, 0x00, 0x04];
+    let (tags, error) = tag_reports(&body, 0);
+    assert!(tags.is_empty());
+    assert!(error.is_some());
+}

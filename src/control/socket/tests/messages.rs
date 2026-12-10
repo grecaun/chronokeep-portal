@@ -140,3 +140,37 @@ fn manual_reads_are_not_a_request() {
     );
     assert!(super::parse_request(msg).is_err());
 }
+
+#[test]
+fn a_whole_message_that_does_not_parse_is_taken_at_once() {
+    // Before, it was put back to wait for more, so the client got no error until it
+    // sent something else.
+    use crate::control::socket::{parse_request, take_message};
+    let mut buf = String::from("{\"command\":\"something_newer\"}\n");
+    let msg = take_message(&mut buf).expect("the message is complete");
+    assert!(parse_request(&msg).is_err());
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn an_incomplete_message_waits_for_the_rest() {
+    use crate::control::socket::take_message;
+    let mut buf = String::from("{\"command\":\"reader_li");
+    assert!(take_message(&mut buf).is_none());
+    assert_eq!(buf, "{\"command\":\"reader_li");
+    buf.push_str("st\"}\n{\"command\":");
+    assert_eq!(take_message(&mut buf).as_deref(), Some("{\"command\":\"reader_list\"}\n"));
+    assert!(take_message(&mut buf).is_none(), "the next one isn't complete yet");
+    assert_eq!(buf, "{\"command\":");
+}
+
+#[test]
+fn stray_text_with_no_message_is_dropped() {
+    use crate::control::socket::take_message;
+    let mut buf = String::from("garbage\r\n");
+    assert!(take_message(&mut buf).is_none());
+    assert!(buf.is_empty(), "it doesn't pile up");
+    // Stray text before a message is still left for parse_request to skip.
+    let mut buf = String::from("xx{\"command\":\"reader_list\"}");
+    assert_eq!(take_message(&mut buf).as_deref(), Some("xx{\"command\":\"reader_list\"}"));
+}

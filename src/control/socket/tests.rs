@@ -27,6 +27,7 @@ mod shutdown;
 mod clients;
 mod upload_reads;
 mod api_save;
+mod readers;
 
 /// Splits a buffer into messages the same way `handle_stream` does.
 fn split(buffer: &str) -> Vec<String> {

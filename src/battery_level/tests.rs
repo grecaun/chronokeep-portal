@@ -85,3 +85,42 @@ fn charging_shows_right_away_and_clears_the_history() {
     feed(&mut e, &mut now, 13500, SHORT_COUNT);
     assert!(e.long.iter().all(|(_, v)| *v <= CHARGING_MV));
 }
+
+/// The warnings sent as the battery goes through `levels`.
+fn alerts_for(levels: &[u8]) -> Vec<(u8, Alert)> {
+    let mut a = Alerts::default();
+    levels.iter().filter_map(|&p| a.update(p).map(|al| (p, al))).collect()
+}
+
+#[test]
+fn starting_on_a_low_battery_warns() {
+    // Before, the level had to cross the threshold from above, and it starts at 0.
+    assert_eq!(alerts_for(&[25, 25, 24]), [(25, Alert::Low)]);
+    assert_eq!(alerts_for(&[10, 10]), [(10, Alert::Critical)]);
+}
+
+#[test]
+fn draining_warns_low_then_critical_once_each() {
+    assert_eq!(alerts_for(&[80, 31, 30, 29, 20, 16, 15, 14, 5]), [(30, Alert::Low), (15, Alert::Critical)]);
+}
+
+#[test]
+fn a_drop_past_both_thresholds_says_critical() {
+    assert_eq!(alerts_for(&[40, 12, 11]), [(12, Alert::Critical)]);
+}
+
+#[test]
+fn hovering_around_a_threshold_warns_once() {
+    assert_eq!(alerts_for(&[31, 30, 31, 30, 33, 30]), [(30, Alert::Low)]);
+    assert_eq!(alerts_for(&[16, 15, 16, 15, 19, 15]), [(16, Alert::Low), (15, Alert::Critical)]);
+}
+
+#[test]
+fn warns_again_after_recovering_or_charging() {
+    // Recovered well above low: both warn again.
+    assert_eq!(alerts_for(&[30, 36, 30]), [(30, Alert::Low), (30, Alert::Low)]);
+    // Back above critical but still low: only critical again.
+    assert_eq!(alerts_for(&[15, 21, 15]), [(15, Alert::Critical), (15, Alert::Critical)]);
+    // Charging, then unplugged while still low.
+    assert_eq!(alerts_for(&[25, CHARGING_PERCENT, 25]), [(25, Alert::Low), (25, Alert::Low)]);
+}

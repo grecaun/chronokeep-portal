@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{sync::{Arc, Condvar, Mutex, WaitTimeoutResult}, time::Duration};
+use std::{sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex, WaitTimeoutResult}, time::Duration};
 
 use chrono::Utc;
 use reqwest::header::{HeaderMap, AUTHORIZATION, CONTENT_TYPE};
@@ -63,7 +63,13 @@ pub struct Notifier {
     notifications: Arc<Mutex<Vec<(Notification, String, i8)>>>,
     api_notifications: Arc<Mutex<Vec<(Api, APINotification)>>>,
     waiter: Arc<(Mutex<bool>, Condvar)>,
+    /// Set by stop(): send what's queued, then finish.
+    stopped: Arc<AtomicBool>,
 }
+
+/// If portal is stopping but stop() is never called, the notifier finishes after this
+/// many passes, so it can't hold up the stop forever.
+const PASSES_AFTER_KEEPALIVE: usize = 2;
 
 impl Notifier {
     pub fn new(
@@ -76,7 +82,20 @@ impl Notifier {
             notifications: Arc::new(Mutex::new(vec!())),
             api_notifications: Arc::new(Mutex::new(vec!())),
             waiter: Arc::new((Mutex::new(true), Condvar::new())),
+            stopped: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Sends everything already queued, then stops the notifier thread. Before, the
+    /// thread stopped as soon as portal began stopping, so notifications queued while it
+    /// was busy (like "shutting down" right after "battery critical") were never sent.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.waiter;
+        if let Ok(mut waiting) = lock.lock() {
+            *waiting = false;
+        }
+        cvar.notify_one();
     }
 
     pub fn send_notification(&self, note: Notification, time: String) {
@@ -144,24 +163,45 @@ impl Notifier {
                 return;
             },
         }
+        let mut passes_after_keepalive = 0;
         loop {
-            if let Ok(keepalive) = self.keepalive.try_lock() {
-                if *keepalive == false {
+            let stopping = self.stopped.load(Ordering::SeqCst);
+            if stopping {
+                println!("Notifier sending what's left, then stopping.");
+            } else {
+                let (lock, cvar) = &*self.waiter.clone();
+                let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut result: WaitTimeoutResult;
+                while *waiting && !self.stopped.load(Ordering::SeqCst) {
+                    (waiting, result) = match cvar.wait_timeout(waiting, Duration::from_secs(30)) {
+                        Ok(r) => r,
+                        Err(e) => e.into_inner(),
+                    };
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+                *waiting = true;
+                drop(waiting);
+            }
+            self.send_queued(&http_client, stopping);
+            if stopping {
+                break;
+            }
+            if self.keepalive.lock().map(|ka| !*ka).unwrap_or(true) {
+                passes_after_keepalive += 1;
+                if passes_after_keepalive > PASSES_AFTER_KEEPALIVE {
                     println!("Notifier thread stopping.");
                     break;
                 }
             }
-            let (lock, cvar) = &*self.waiter.clone();
-            let mut waiting = lock.lock().unwrap();
-            let mut result: WaitTimeoutResult;
-            while *waiting {
-                (waiting, result) = cvar.wait_timeout(waiting, Duration::from_secs(30)).unwrap();
-                if result.timed_out() {
-                    break;
-                }
-            }
-            *waiting = true;
-            drop(waiting);
+        } // end loop
+    }
+
+    /// Sends every queued notification once. While `stopping`, one that fails isn't
+    /// queued again.
+    fn send_queued(&self, http_client: &reqwest::blocking::Client, stopping: bool) {
+        {
             // Send NTFY notification.
             let mut work_list: Vec<(Notification, String, i8)> = vec!();
             if let Ok(mut notifications) = self.notifications.lock() {
@@ -256,7 +296,7 @@ impl Notifier {
                             },
                             Err(e) => {
                                 println!("Error sending notification: {e}");
-                                if *retry < 5 {
+                                if *retry < 5 && !stopping {
                                     if let Ok(mut notifications) = self.notifications.lock() {
                                         notifications.push((note.clone(), time.clone(), *retry + 1));
                                     }
@@ -298,7 +338,7 @@ impl Notifier {
                         }
                     };
             }
-        } // end loop
+        }
     }
 }
 
