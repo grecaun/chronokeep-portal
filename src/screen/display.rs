@@ -447,7 +447,9 @@ impl CharacterDisplay {
                                                 manual_upload = true;
                                             }
                                             SETTINGS_MENU_UPLOAD_INTERVAL => {  // Upload Interval
-                                                if control.upload_interval > 0 {
+                                                // 1 is the least, as the web page allows; the uploader
+                                                // treats 0 as 1 anyway, so the screen showed 0 for 1.
+                                                if control.upload_interval > 1 {
                                                     if let Ok(mut sq) = self.sqlite.lock() {
                                                         control.upload_interval -= 1;
                                                         if let Err(e) = sq.set_setting(&Setting::new(SETTING_UPLOAD_INTERVAL.to_string(), control.upload_interval.to_string())) {
