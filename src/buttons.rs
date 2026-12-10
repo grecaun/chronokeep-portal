@@ -78,7 +78,13 @@ impl Buttons {
     }
 
     pub fn run(&self) {
-        let a_gpio = Gpio::new().unwrap();
+        let a_gpio = match Gpio::new() {
+            Ok(g) => g,
+            Err(e) => {
+                println!("Unable to use the GPIO pins, so the buttons won't work. {e}");
+                return;
+            }
+        };
         if let (Ok(up_btn),
                 Ok(down_btn),
                 Ok(left_btn),
@@ -114,7 +120,17 @@ impl Buttons {
                         break;
                     }
                 }
-                if let Ok(result) = a_gpio.poll_interrupts(&btns, false, Some(Duration::from_millis(1250))) {
+                let result = match a_gpio.poll_interrupts(&btns, false, Some(Duration::from_millis(1250))) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // Before, the loop went straight round, using a whole CPU core
+                        // for as long as the error lasted.
+                        println!("Error reading the buttons. {e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                };
+                {
                     match result {
                         Some((pin, _event)) => {
                             let p = pin.pin();

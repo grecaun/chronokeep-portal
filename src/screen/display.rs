@@ -85,8 +85,9 @@ impl CharacterDisplay {
                     break;
                 }
             }
-            if let Ok(mut presses) = self.button_presses.clone().try_lock() {
-                for press in &*presses {
+            {
+                let presses = crate::screen::take_presses(&self.button_presses);
+                for press in &presses {
                     match press {
                         ButtonPress::Up => {
                             match self.current_menu[0] {
@@ -1144,7 +1145,6 @@ impl CharacterDisplay {
                         },
                     } 
                 }
-                presses.clear();
             }
             let mut connected = false;
             if let Ok(u_readers) = self.readers.lock() {

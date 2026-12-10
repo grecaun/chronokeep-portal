@@ -77,6 +77,23 @@ pub const READING_MENU_UPLOAD: u8 = 2;
 /// at full volume and was only refreshed when the settings menu opened, so the first
 /// press while reading could jump to full volume.
 #[cfg_attr(not(target_os = "linux"), allow(unused))]
+/// Queues a button press for the screen thread. Waits for the queue, which is only
+/// ever held for a moment: before, a press made while the screen thread held it
+/// was thrown away.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn push_press(queue: &Mutex<Vec<ButtonPress>>, press: ButtonPress) {
+    queue.lock().unwrap_or_else(|e| e.into_inner()).push(press);
+}
+
+/// Takes every queued press, leaving the queue empty and free. Before, the screen
+/// thread held the queue while it acted on the presses, which can take minutes (a
+/// manual upload) or seconds (starting readers, playing a voice), and every button
+/// pressed meanwhile was lost.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn take_presses(queue: &Mutex<Vec<ButtonPress>>) -> Vec<ButtonPress> {
+    std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(crate) fn volume_step(current: f32, up: bool) -> u8 {
     let tenths = if current.is_finite() { (current * 10.0).round().clamp(0.0, 10.0) as u8 } else { 10 };
     if up { (tenths + 1).min(10) } else { tenths.saturating_sub(1) }
@@ -114,6 +131,19 @@ pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presses_made_while_the_screen_is_busy_are_kept() {
+        let queue = Mutex::new(Vec::new());
+        push_press(&queue, ButtonPress::Down);
+        let taken = take_presses(&queue);
+        assert_eq!(taken, [ButtonPress::Down]);
+        // The screen is still acting on `taken`; the queue is free for new presses.
+        push_press(&queue, ButtonPress::Enter);
+        push_press(&queue, ButtonPress::Up);
+        assert_eq!(take_presses(&queue), [ButtonPress::Enter, ButtonPress::Up]);
+        assert!(take_presses(&queue).is_empty());
+    }
 
     #[test]
     fn every_line_is_one_screen_line() {
@@ -195,6 +225,7 @@ pub struct DisplayInfo {
     settings_menu: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ButtonPress {
     Up,
     Down,
@@ -337,8 +368,6 @@ impl CharacterDisplay {
     }
 
     pub fn register_button(&self, button: ButtonPress) {
-        if let Ok(mut presses) = self.button_presses.try_lock() {
-            presses.push(button);
-        }
+        push_press(&self.button_presses, button);
     }
 }
