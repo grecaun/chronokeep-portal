@@ -42,7 +42,10 @@ pub struct Reconnector {
     id: i64,
     count: i32,
     notifier: notifier::Notifier,
-    uploader: Arc<uploader::Uploader>
+    uploader: Arc<uploader::Uploader>,
+    /// The status of the connection this reconnector last made, to tell its own
+    /// attempt apart from one someone else started.
+    own_status: Option<Arc<Mutex<ReaderStatus>>>,
 }
 
 
@@ -74,6 +77,7 @@ impl Reconnector {
             count,
             notifier,
             uploader,
+            own_status: None,
         }
     }
 
@@ -111,13 +115,17 @@ impl Reconnector {
         }
     }
 
-    fn attempt(&self) -> Attempt {
+    fn attempt(&mut self) -> Attempt {
         let status = {
             let Ok(mut readers) = self.readers.lock() else { return Attempt::HandedOff };
             let Some(ix) = readers.iter().position(|x| x.id() == self.id) else {
                 // The reader was removed; nothing to reconnect.
                 return Attempt::HandedOff
             };
+            if started_elsewhere(&readers[ix], self.own_status.as_ref()) {
+                println!("Reader {} was started again while waiting to reconnect.", readers[ix].nickname());
+                return Attempt::HandedOff
+            }
             let mut old_reader = readers.remove(ix);
             println!("Reconnecting to reader {}.", old_reader.nickname());
             old_reader.set_control_sockets(self.control_sockets.clone());
@@ -149,6 +157,7 @@ impl Reconnector {
                 self.notifier.clone(),
             );
             let status = old_reader.status.clone();
+            self.own_status = Some(status.clone());
             readers.push(old_reader);
             match result {
                 Ok(j) => {
@@ -190,6 +199,13 @@ impl Reconnector {
         }
         Attempt::Failed
     }
+}
+
+/// True when the reader is connecting or reading on a connection this reconnector
+/// didn't make: someone started it while the reconnector was waiting.
+pub(crate) fn started_elsewhere(reader: &super::Reader, own_status: Option<&Arc<Mutex<ReaderStatus>>>) -> bool {
+    let ours = own_status.is_some_and(|s| Arc::ptr_eq(s, &reader.status));
+    !ours && reader.is_busy() == Some(true)
 }
 
 enum Attempt {

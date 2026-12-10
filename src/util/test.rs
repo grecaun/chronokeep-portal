@@ -131,3 +131,21 @@ fn test_pretty_time() {
     let pretty = pretty_time(&t);
     assert_eq!(String::from("1:06:04"), pretty);
 }
+
+#[test]
+fn exactly_an_hour_shows_hours() {
+    assert_eq!(pretty_time(&3600), "1:00:00");
+    assert_eq!(pretty_time(&3599), "59:59");
+}
+
+#[test]
+fn a_thousand_milliseconds_is_not_a_time() {
+    assert!(pretty_time_full(&Time { seconds: 5, milliseconds: 1000 }).is_err());
+    assert_eq!(pretty_time_full(&Time { seconds: 5, milliseconds: 999 }).unwrap(), "0:00:05.999");
+}
+
+#[test]
+fn a_timestamp_too_large_is_an_error_not_a_panic() {
+    assert!(crate::util::utc_seconds_to_string(i64::MAX).is_err());
+    assert_eq!(crate::util::utc_seconds_to_string(0).unwrap(), "1970-01-01 00:00:00");
+}

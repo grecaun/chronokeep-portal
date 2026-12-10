@@ -530,7 +530,7 @@ impl CharacterDisplay {
                                                             // make sure to iterate through the vec in reverse so we don't have some weird loop issues
                                                             for ix in (0..u_readers.len()).rev() {
                                                                 let mut reader = u_readers.remove(ix);
-                                                                if reader.is_connected() != Some(true) {
+                                                                if reader.is_busy() != Some(true) {
                                                                     reader.set_control_sockets(self.control_sockets.clone());
                                                                     reader.set_readers(self.readers.clone());
                                                                     reader.set_read_repeaters(self.read_repeaters.clone());
@@ -884,7 +884,7 @@ impl CharacterDisplay {
                                                             let mut connected_readers: usize = 0;
                                                             for ix in (0..num_readers).rev() {
                                                                 let mut reader = u_readers.remove(ix);
-                                                                if reader.is_connected() != Some(true) {
+                                                                if reader.is_busy() != Some(true) {
                                                                     reader.set_control_sockets(self.control_sockets.clone());
                                                                     reader.set_readers(self.readers.clone());
                                                                     reader.set_read_repeaters(self.read_repeaters.clone());

@@ -978,7 +978,7 @@ fn handle_stream(
                                     match u_readers.iter().position(|x| x.id() == id) {
                                         Some(ix) => {
                                             let old_reader = u_readers.remove(ix);
-                                            if old_reader.is_connected() != Some(true) {
+                                            if old_reader.is_busy() != Some(true) {
                                                 match reader::Reader::new(
                                                     old_reader.id(),
                                                     String::from(old_reader.kind()),
@@ -1124,7 +1124,7 @@ fn handle_stream(
                                     let mut connected_readers: usize = 0;
                                     for ix in (0..num_readers).rev() {
                                         let mut reader = u_readers.remove(ix);
-                                        if reader.is_connected() != Some(true) {
+                                        if reader.is_busy() != Some(true) {
                                             reader.set_control_sockets(control_sockets.clone());
                                             reader.set_readers(readers.clone());
                                             reader.set_read_repeaters(read_repeaters.clone());

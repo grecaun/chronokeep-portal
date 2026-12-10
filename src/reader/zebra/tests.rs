@@ -411,3 +411,162 @@ fn box_numbering_is_the_same_for_reads_and_the_antenna_list() {
     seen.sort();
     assert_eq!(seen, (0..MAX_ANTENNAS).collect::<Vec<_>>());
 }
+
+/// Every request portal sends says its own length and id correctly, and is LLRP version 1.
+#[test]
+fn every_request_is_well_formed() {
+    let id: u32 = 0x01020304;
+    let r: u32 = 7;
+    let all: Vec<(&str, Vec<u8>)> = vec![
+        ("get_reader_capabilities", requests::get_reader_capabilities(&id).to_vec()),
+        ("add_rospec", requests::add_rospec(&id, &r).to_vec()),
+        ("delete_rospec", requests::delete_rospec(&id, &r).to_vec()),
+        ("start_rospec", requests::start_rospec(&id, &r).to_vec()),
+        ("stop_rospec", requests::stop_rospec(&id, &r).to_vec()),
+        ("enable_rospec", requests::enable_rospec(&id, &r).to_vec()),
+        ("disable_rospec", requests::disable_rospec(&id, &r).to_vec()),
+        ("get_rospecs", requests::get_rospecs(&id).to_vec()),
+        ("delete_access_spec", requests::delete_access_spec(&id, &r).to_vec()),
+        ("purge_tags", requests::purge_tags(&id).to_vec()),
+        ("get_access_specs", requests::get_access_specs(&id).to_vec()),
+        ("get_reader_config", requests::get_reader_config(&id, &0, &0, &0, &0).to_vec()),
+        ("set_keepalive", requests::set_keepalive(&id).to_vec()),
+        ("set_no_filter", requests::set_no_filter(&id).to_vec()),
+        ("set_reader_config", requests::set_reader_config(&id).to_vec()),
+        ("close_connection", requests::close_connection(&id).to_vec()),
+        ("keepalive_ack", requests::keepalive_ack(&id).to_vec()),
+        ("enable_events_and_reports", requests::enable_events_and_reports(&id).to_vec()),
+    ];
+    for (name, msg) in all {
+        let version = msg[0] >> 2 & 0x07;
+        let length = u32::from_be_bytes([msg[2], msg[3], msg[4], msg[5]]) as usize;
+        let msg_id = u32::from_be_bytes([msg[6], msg[7], msg[8], msg[9]]);
+        assert_eq!(version, 1, "{name} version");
+        assert_eq!(length, msg.len(), "{name} length");
+        assert_eq!(msg_id, id, "{name} id");
+    }
+}
+
+/// The parameters inside add_rospec add up: each one's length fits inside its parent.
+#[test]
+fn add_rospec_parameters_nest_correctly() {
+    let msg = requests::add_rospec(&1, &7);
+    // ROSpec starts after the 10 byte header.
+    fn check(bytes: &[u8], name: &str) {
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] & 0x80 != 0 {
+                panic!("{name}: TV parameter at {at} isn't expected in add_rospec");
+            }
+            assert!(at + 4 <= bytes.len(), "{name}: parameter header at {at} cut short");
+            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            assert!(len >= 4 && at + len <= bytes.len(), "{name}: parameter at {at} says {len} bytes, {} left", bytes.len() - at);
+            at += len;
+        }
+        assert_eq!(at, bytes.len(), "{name}: parameters don't fill their parent");
+    }
+    check(&msg[10..], "add_rospec");
+}
+
+#[test]
+fn a_reader_is_busy_while_connecting_or_reading() {
+    use ReaderStatus::*;
+    for s in [ConnectingKeepalive, ConnectingPurgeTags, ConnectingSetNoFilter, ConnectingSetReaderConfig,
+        ConnectingEnableEventsAndReports, ConnectingGetReaderConfig, ConnectingDeleteAccessSpec,
+        ConnectingDeleteRospec, ConnectingAddRospec, ConnectingEnableRospec, ConnectingStartRospec, Connected] {
+        assert!(s.is_busy(), "{s:?} is busy");
+    }
+    for s in [Disconnected, Errored, Unknown, StoppingDisableRospec, StoppingDeleteRospec] {
+        assert!(!s.is_busy(), "{s:?} can be started");
+    }
+}
+
+/// A silent pretend reader on a free port, and what connect needs.
+struct Bench {
+    port: u16,
+    path: &'static str,
+    sqlite: Arc<Mutex<crate::database::sqlite::SQLite>>,
+    control: Arc<Mutex<control::Control>>,
+    saver: Arc<processor::ReadSaver>,
+    sound: Arc<SoundNotifier>,
+    notifier: notifier::Notifier,
+}
+
+impl Bench {
+    fn new(path: &'static str) -> Bench {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut sq = crate::database::sqlite::tests::setup_tests(path);
+        let control = Arc::new(Mutex::new(control::Control::new(&mut sq).unwrap()));
+        let sqlite = Arc::new(Mutex::new(sq));
+        let saver = Arc::new(processor::ReadSaver::new(sqlite.clone()));
+        let notifier = notifier::Notifier::new(Arc::new(Mutex::new(true)), control.clone());
+        Bench { port, path, sqlite, control, saver, sound: Arc::new(SoundNotifier::new()), notifier }
+    }
+
+    fn reader(&self) -> super::super::Reader {
+        super::super::Reader::new_no_repeaters(1, String::from(super::super::READER_KIND_ZEBRA), String::from("Finish"), String::from("127.0.0.1"), self.port, 0).unwrap()
+    }
+
+    fn connect(&self, reader: &mut super::super::Reader) -> thread::JoinHandle<()> {
+        connect(reader, &self.sqlite, &self.control, &self.saver, self.sound.clone(), None, self.notifier.clone()).unwrap()
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(self.path);
+    }
+}
+
+fn finishes(handle: &thread::JoinHandle<()>) -> bool {
+    let begin = Instant::now();
+    while !handle.is_finished() {
+        if begin.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn connecting_again_stops_the_last_connection() {
+    // With its own stop flag, a second connection would otherwise leave the first
+    // running with nothing able to stop it.
+    let bench = Bench::new("./test_zebra_connect_twice.sqlite");
+    let mut reader = bench.reader();
+    let first = bench.connect(&mut reader);
+    thread::sleep(Duration::from_millis(200));
+    let second = bench.connect(&mut reader);
+    assert!(finishes(&first), "the first connection's thread stopped");
+    assert!(!second.is_finished());
+    _ = reader.disconnect();
+    assert!(finishes(&second));
+}
+
+#[test]
+fn the_reconnector_leaves_a_reader_someone_started() {
+    use crate::reader::reconnector::started_elsewhere;
+    let bench = Bench::new("./test_zebra_started_elsewhere.sqlite");
+    let mut reader = bench.reader();
+    // Stopped: the reconnector carries on.
+    assert!(!started_elsewhere(&reader, None));
+    // Someone started it while the reconnector waited.
+    let handle = bench.connect(&mut reader);
+    assert!(started_elsewhere(&reader, None));
+    // The reconnector's own attempt, still connecting, isn't someone else's.
+    let own = reader.status.clone();
+    assert!(!started_elsewhere(&reader, Some(&own)));
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+}

@@ -61,6 +61,14 @@ pub enum ReaderStatus {
     Unknown,
 }
 
+impl ReaderStatus {
+    /// Connecting or reading: starting the reader now would make a second connection.
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, ReaderStatus::Disconnected | ReaderStatus::Errored | ReaderStatus::Unknown
+            | ReaderStatus::StoppingDisableRospec | ReaderStatus::StoppingDeleteRospec)
+    }
+}
+
 impl Default for ReaderStatus {
     fn default() -> Self { ReaderStatus::Disconnected }
 }
@@ -287,6 +295,12 @@ impl Reader {
             output = Some(ReaderStatus::Connected == *con)
         }
         output
+    }
+
+    /// Whether the reader is connecting or reading. Starting it is skipped while it is:
+    /// a reader that hadn't finished connecting used to be connected a second time.
+    pub fn is_busy(&self) -> Option<bool> {
+        self.status.lock().ok().map(|s| s.is_busy())
     }
 
     pub fn is_reading(&self) -> Option<bool> {

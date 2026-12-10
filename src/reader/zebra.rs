@@ -152,6 +152,11 @@ pub fn connect(
             // timed out attempt, and Start All couldn't restart a reader stopped on its
             // own. Fresh ones also keep a thread still finishing from writing over this
             // connection's status.
+            // Any earlier connection still running is told to stop, so it can't be left
+            // running with nothing able to stop it.
+            if let Ok(mut old) = reader.keepalive.lock() {
+                *old = false;
+            }
             reader.keepalive = Arc::new(sync::Mutex::new(true));
             // The first request goes out once the reader says it accepted the connection.
             reader.status = Arc::new(sync::Mutex::new(ReaderStatus::ConnectingKeepalive));

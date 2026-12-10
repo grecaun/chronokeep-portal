@@ -25,7 +25,6 @@ use crate::database::sqlite;
 use crate::database::Database;
 use crate::objects::backup;
 use crate::objects::backup::Backup;
-use crate::objects::setting;
 
 pub mod control;
 pub mod defaults;
@@ -86,123 +85,7 @@ fn main() {
         match backup::restore_backup() {
             Ok(val) => {
                 backup::restore_readers_and_apis(&mut sqlite, &val);
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_PORTAL_NAME),
-                    val.name
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving portal name {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_READ_WINDOW),
-                    val.read_window.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving read window {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_CHIP_TYPE),
-                    val.chip_type
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_PLAY_SOUND),
-                    val.play_sound.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_VOLUME),
-                    val.volume.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_VOICE),
-                    String::from(val.voice.as_str())
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_AUTO_REMOTE),
-                    val.auto_remote.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_UPLOAD_INTERVAL),
-                    val.upload_interval.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving chip type {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_NTFY_URL),
-                    val.ntfy_url
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving ntfy url {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_NTFY_USER),
-                    val.ntfy_user
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving ntfy user {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_NTFY_PASS),
-                    val.ntfy_pass
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving ntfy pass {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_NTFY_TOPIC),
-                    val.ntfy_topic
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving ntfy topic {e}");
-                    }
-                }
-                match sqlite.set_setting(&setting::Setting::new(
-                    String::from(control::SETTING_ENABLE_NTFY),
-                    val.enable_ntfy.to_string()
-                )) {
-                    Ok(_) => {},
-                    Err(e) => {
-                        println!("error saving enable ntfy {e}");
-                    }
-                }
+                backup::restore_settings(&mut sqlite, &val);
             },
             Err(_) => (),
         };
@@ -240,6 +123,8 @@ fn main() {
             ntfy_pass: control.ntfy_pass,
             ntfy_topic: control.ntfy_topic,
             enable_ntfy: control.enable_ntfy,
+            screen_type: Some(control.screen_type),
+            beep_ignore: Some(control.beep_ignore),
             readers,
             api
         };

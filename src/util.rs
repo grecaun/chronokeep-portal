@@ -27,28 +27,28 @@ pub struct Time {
 }
 
 pub fn pretty_time_full(t: &Time) -> Result<String, &'static str> {
-    if t.milliseconds > 1000 {
+    if t.milliseconds >= 1000 {
         return Err("invalid time specified: milliseconds too large")
     }
     Ok(format!("{}:{:02}:{:02}.{:03}", t.seconds / 3600, (t.seconds % 3600) / 60, t.seconds % 60, t.milliseconds))
 }
 
 pub fn pretty_time(seconds: &u64) -> String {
-    if seconds > &3600 {
+    if *seconds >= 3600 {
         return format!("{}:{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60, seconds % 60);
     }
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 pub fn utc_seconds_to_local_string(seconds: i64) -> Result<String, &'static str> {
-    match Utc.timestamp_millis_opt(seconds * 1000) {
+    match Utc.timestamp_opt(seconds, 0) {
         LocalResult::Single(time) => Ok(Local.from_utc_datetime(&time.naive_utc()).format("%Y-%m-%d %H:%M:%S").to_string()),
         _ => Err("seconds not a valid timestamp")
     }
 }
 
 pub fn utc_seconds_to_string(seconds: i64) -> Result<String, &'static str> {
-    match Utc.timestamp_millis_opt(seconds * 1000) {
+    match Utc.timestamp_opt(seconds, 0) {
         LocalResult::Single(time) => Ok(Utc.from_utc_datetime(&time.naive_utc()).format("%Y-%m-%d %H:%M:%S").to_string()),
         _ => Err("seconds not a valid timestamp")
     }

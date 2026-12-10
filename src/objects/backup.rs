@@ -40,6 +40,11 @@ pub struct Backup {
     pub ntfy_pass: String,
     pub ntfy_topic: String,
     pub enable_ntfy: bool,
+    /// Missing from backups written before these were added.
+    #[serde(default)]
+    pub screen_type: Option<String>,
+    #[serde(default)]
+    pub beep_ignore: Option<u16>,
 
     pub readers: Vec<reader::Reader>,
     pub api: Vec<api::Api>,
@@ -99,6 +104,38 @@ pub fn restore_readers_and_apis(sqlite: &mut crate::database::sqlite::SQLite, ba
         );
         if let Err(e) = sqlite.save_api(&new) {
             println!("error saving api {e}");
+        }
+    }
+}
+
+/// Saves the backup's settings to `sqlite`. A setting the backup doesn't have keeps
+/// what's there.
+pub fn restore_settings(sqlite: &mut crate::database::sqlite::SQLite, backup: &Backup) {
+    use crate::{control, database::Database, objects::setting::Setting};
+    let mut settings = vec![
+        (control::SETTING_PORTAL_NAME, backup.name.clone()),
+        (control::SETTING_READ_WINDOW, backup.read_window.to_string()),
+        (control::SETTING_CHIP_TYPE, backup.chip_type.clone()),
+        (control::SETTING_PLAY_SOUND, backup.play_sound.to_string()),
+        (control::SETTING_VOLUME, backup.volume.to_string()),
+        (control::SETTING_VOICE, String::from(backup.voice.as_str())),
+        (control::SETTING_AUTO_REMOTE, backup.auto_remote.to_string()),
+        (control::SETTING_UPLOAD_INTERVAL, backup.upload_interval.to_string()),
+        (control::SETTING_NTFY_URL, backup.ntfy_url.clone()),
+        (control::SETTING_NTFY_USER, backup.ntfy_user.clone()),
+        (control::SETTING_NTFY_PASS, backup.ntfy_pass.clone()),
+        (control::SETTING_NTFY_TOPIC, backup.ntfy_topic.clone()),
+        (control::SETTING_ENABLE_NTFY, backup.enable_ntfy.to_string()),
+    ];
+    if let Some(screen_type) = &backup.screen_type {
+        settings.push((control::SETTING_SCREEN_TYPE, screen_type.clone()));
+    }
+    if let Some(beep_ignore) = backup.beep_ignore {
+        settings.push((control::SETTING_BEEP_IGNORE, beep_ignore.to_string()));
+    }
+    for (name, value) in settings {
+        if let Err(e) = sqlite.set_setting(&Setting::new(String::from(name), value)) {
+            println!("error saving setting {name}: {e}");
         }
     }
 }
