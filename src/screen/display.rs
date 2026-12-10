@@ -98,12 +98,9 @@ impl CharacterDisplay {
                                     }
                                 }
                                 READING_MENU => { // currently reading chips, raise volume
-                                    if self.volume < 10 {
-                                        self.volume += 1;
-                                    } else {
-                                        self.volume = 10;
-                                    }
                                     if let Ok(mut control) = self.control.lock() {
+                                        // From the live volume, which may have changed elsewhere.
+                                        self.volume = crate::screen::volume_step(control.volume, true);
                                         if let Ok(mut sq) = self.sqlite.lock() {
                                             control.volume = (self.volume as f32) / 10.0;
                                             if let Err(e) = sq.set_setting(&Setting::new(SETTING_VOLUME.to_string(), control.volume.to_string())) {
@@ -134,6 +131,8 @@ impl CharacterDisplay {
                                             if self.year < 2200 { // max of 175 years from the day this is typed
                                                 self.year += 1;
                                             }
+                                            // 29 February only in a leap year.
+                                            self.day = self.day.min(crate::screen::days_in_month(self.year, self.month));
                                         },
                                         TIME_MENU_MONTH => {
                                             if self.month < 12 {
@@ -215,14 +214,9 @@ impl CharacterDisplay {
                                     }
                                 },
                                 READING_MENU => { // currently reading chips, lower volume
-                                    if self.volume > 10 {
-                                        self.volume = 10;
-                                    } else if self.volume > 0 {
-                                        self.volume -= 1;
-                                    } else {
-                                        self.volume = 0;
-                                    }
                                     if let Ok(mut control) = self.control.lock() {
+                                        // From the live volume, which may have changed elsewhere.
+                                        self.volume = crate::screen::volume_step(control.volume, false);
                                         if let Ok(mut sq) = self.sqlite.lock() {
                                             control.volume = (self.volume as f32) / 10.0;
                                             if let Err(e) = sq.set_setting(&Setting::new(SETTING_VOLUME.to_string(), control.volume.to_string())) {
@@ -253,6 +247,8 @@ impl CharacterDisplay {
                                             if self.year > 2020 { // min year is 2020
                                                 self.year -= 1;
                                             } // No rollover here
+                                            // 29 February only in a leap year.
+                                            self.day = self.day.min(crate::screen::days_in_month(self.year, self.month));
                                         },
                                         TIME_MENU_MONTH => {
                                             if self.month > 1 { // min month is january (1)
@@ -359,13 +355,7 @@ impl CharacterDisplay {
                                             }
                                             SETTINGS_MENU_VOLUME => {  // Volume
                                                 // lower volume
-                                                if self.volume > 10 {
-                                                    self.volume = 10;
-                                                } else if self.volume > 0 {
-                                                    self.volume -= 1;
-                                                } else {
-                                                    self.volume = 0;
-                                                }
+                                                self.volume = crate::screen::volume_step(control.volume, false);
                                                 if let Ok(mut sq) = self.sqlite.lock() {
                                                     control.volume = (self.volume as f32) / 10.0;
                                                     if let Err(e) = sq.set_setting(&Setting::new(SETTING_VOLUME.to_string(), control.volume.to_string())) {
@@ -375,13 +365,7 @@ impl CharacterDisplay {
                                             }
                                             SETTINGS_MENU_BEEP_IGNORE => {
                                                 // decrease ignore period
-                                                if self.beep_ignore > crate::defaults::MAX_BEEP_IGNORE {
-                                                    self.beep_ignore = crate::defaults::MAX_BEEP_IGNORE;
-                                                } else if self.beep_ignore > 4 {
-                                                    self.beep_ignore -= 5;
-                                                } else {
-                                                    self.beep_ignore = 0;
-                                                }
+                                                self.beep_ignore = crate::screen::beep_ignore_step(control.beep_ignore, false);
                                                 if let Ok(mut sq) = self.sqlite.lock() {
                                                     control.beep_ignore = self.beep_ignore;
                                                     if let Err(e) = sq.set_setting(&Setting::new(SETTING_BEEP_IGNORE.to_string(), control.beep_ignore.to_string())) {
@@ -717,11 +701,7 @@ impl CharacterDisplay {
                                             }
                                             SETTINGS_MENU_VOLUME => {  // Volume
                                                 // raise volume
-                                                if self.volume < 10 {
-                                                    self.volume += 1;
-                                                } else {
-                                                    self.volume = 10;
-                                                }
+                                                self.volume = crate::screen::volume_step(control.volume, true);
                                                 if let Ok(mut sq) = self.sqlite.lock() {
                                                     control.volume = (self.volume as f32) / 10.0;
                                                     if let Err(e) = sq.set_setting(&Setting::new(SETTING_VOLUME.to_string(), control.volume.to_string())) {
@@ -731,11 +711,7 @@ impl CharacterDisplay {
                                             }
                                             SETTINGS_MENU_BEEP_IGNORE => {
                                                 // increase ignore period
-                                                if self.beep_ignore + 5 < crate::defaults::MAX_BEEP_IGNORE {
-                                                    self.beep_ignore += 5;
-                                                } else {
-                                                    self.beep_ignore = crate::defaults::MAX_BEEP_IGNORE;
-                                                }
+                                                self.beep_ignore = crate::screen::beep_ignore_step(control.beep_ignore, true);
                                                 if let Ok(mut sq) = self.sqlite.lock() {
                                                     control.beep_ignore = self.beep_ignore;
                                                     if let Err(e) = sq.set_setting(&Setting::new(SETTING_BEEP_IGNORE.to_string(), control.beep_ignore.to_string())) {
@@ -1020,6 +996,15 @@ impl CharacterDisplay {
                                         SETTINGS_MENU_SET_TIME_MANUAL => {
                                             self.current_menu[0] = MANUAL_TIME_MENU;
                                             self.current_menu[1] = TIME_MENU_YEAR;
+                                            // Start from now. Before, it started from when portal started, which
+                                            // could be hours ago.
+                                            let now: DateTime<Local> = SystemTime::now().into();
+                                            self.year = now.year() as u16;
+                                            self.month = now.month() as u8;
+                                            self.day = now.day() as u8;
+                                            self.hour = now.hour() as u8;
+                                            self.minute = now.minute() as u8;
+                                            self.seconds = now.second() as u8;
                                         },
                                         SETTINGS_MENU_DELETE_CHIP_READS => {
                                             self.current_menu[0] = DELETE_READS_MENU;
@@ -1129,12 +1114,12 @@ impl CharacterDisplay {
                                         let _ = write!(lcd, "{:<20}", "");
                                         match std::env::consts::OS {
                                             "linux" => {
-                                                match std::process::Command::new("sudo").arg("date")
+                                                match crate::control::socket::command_succeeded(std::process::Command::new("sudo").arg("date")
                                                     .arg(format!("--set={:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                                                        self.year, self.month, self.day, self.hour, self.minute, self.seconds)).status()
+                                                        self.year, self.month, self.day, self.hour, self.minute, self.seconds)).status())
                                                 {
                                                     Ok(_) => {
-                                                        match std::process::Command::new("sudo").arg("hwclock").arg("-w").status() {
+                                                        match crate::control::socket::command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
                                                             Ok(_) => {
                                                                 self.current_menu[0] = SETTINGS_MENU;
                                                                 self.current_menu[1] = SETTINGS_MENU_SET_TIME_MANUAL;

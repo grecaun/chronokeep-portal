@@ -160,6 +160,8 @@ pub fn connect(
             reader.keepalive = Arc::new(sync::Mutex::new(true));
             // The first request goes out once the reader says it accepted the connection.
             reader.status = Arc::new(sync::Mutex::new(ReaderStatus::ConnectingKeepalive));
+            // Antenna states too, so one from the last connection can't show for this one.
+            reader.antennas = Arc::new(Mutex::new([super::ANTENNA_STATUS_NONE; MAX_ANTENNAS]));
             if let Ok(mut retries) = reader.status_retries.lock() {
                 *retries = 0;
             }
@@ -455,6 +457,12 @@ pub fn connect(
                 }
                 if let Ok(mut con) = t_reader_status.lock() {
                     *con = ReaderStatus::Disconnected;
+                }
+                // Nothing is known about the antennas once disconnected. Before, the last
+                // states stayed, so a stopped reader showed its antennas as connected and
+                // heartbeats said portal was still reading.
+                if let Ok(mut ant) = t_antennas.lock() {
+                    *ant = [super::ANTENNA_STATUS_NONE; MAX_ANTENNAS];
                 }
                 if let Ok(u_readers) = t_readers.lock() {
                     for (_, sock) in crate::control::client::connected(&t_control_sockets) {
@@ -919,9 +927,14 @@ fn process_tags(
         }
     }
     let mut removed: Vec<u128> = Vec::new();
+    let now: u128 = since_epoch.into();
     for (fs, old_tag) in map.values() {
         // if we're 1 second past the window
-        if fs + window + one_second < since_epoch.into() {
+        let expired = fs + window + one_second < now;
+        // Or the clock was set back past when the chip was first seen. Its read would
+        // otherwise wait until the clock caught up, which could be hours.
+        let clock_went_back = *fs > now + window + one_second;
+        if expired || clock_went_back {
             let chip = if chip_type == types::TYPE_CHIP_DEC {format!("{}", old_tag.tag)} else {format!("{:x}", old_tag.tag)};
             reads.push(read::Read::new(
                 0,

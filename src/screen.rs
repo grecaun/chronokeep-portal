@@ -72,6 +72,71 @@ pub const READING_MENU_NIL: u8 = 0;
 pub const READING_MENU_STOP: u8 = 1;
 pub const READING_MENU_UPLOAD: u8 = 2;
 
+/// The volume, in tenths, one step up or down from `current` (0.0 to 1.0). Worked out
+/// from the live setting: the screen used to step from its own copy, which started
+/// at full volume and was only refreshed when the settings menu opened, so the first
+/// press while reading could jump to full volume.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn volume_step(current: f32, up: bool) -> u8 {
+    let tenths = if current.is_finite() { (current * 10.0).round().clamp(0.0, 10.0) as u8 } else { 10 };
+    if up { (tenths + 1).min(10) } else { tenths.saturating_sub(1) }
+}
+
+/// The beep interval, in seconds, one step (5 seconds) up or down from `current`.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn beep_ignore_step(current: u16, up: bool) -> u16 {
+    let current = current.min(crate::defaults::MAX_BEEP_IGNORE);
+    if up { (current + 5).min(crate::defaults::MAX_BEEP_IGNORE) } else { current.saturating_sub(5) }
+}
+
+/// Days in `month` (1 to 12) of `year`.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_in_each_month() {
+        assert_eq!(days_in_month(2027, 1), 31);
+        assert_eq!(days_in_month(2027, 4), 30);
+        assert_eq!(days_in_month(2027, 2), 28);
+        assert_eq!(days_in_month(2028, 2), 29);
+        assert_eq!(days_in_month(2100, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2027, 12), 31);
+    }
+
+    #[test]
+    fn volume_steps_from_the_live_setting() {
+        assert_eq!(volume_step(0.3, true), 4);
+        assert_eq!(volume_step(0.3, false), 2);
+        assert_eq!(volume_step(1.0, true), 10);
+        assert_eq!(volume_step(0.0, false), 0);
+        // Set elsewhere to a value between steps.
+        assert_eq!(volume_step(0.55, true), 7);
+        assert_eq!(volume_step(0.7, false), 6);
+    }
+
+    #[test]
+    fn beep_interval_steps_by_five_within_its_range() {
+        let max = crate::defaults::MAX_BEEP_IGNORE;
+        assert_eq!(beep_ignore_step(60, true), 65);
+        assert_eq!(beep_ignore_step(60, false), 55);
+        assert_eq!(beep_ignore_step(3, false), 0);
+        assert_eq!(beep_ignore_step(max - 2, true), max);
+        assert_eq!(beep_ignore_step(max, true), max);
+    }
+}
+
 #[allow(unused)]
 #[derive(Clone)]
 pub struct CharacterDisplay {

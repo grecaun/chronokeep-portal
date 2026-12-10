@@ -228,3 +228,18 @@ fn last_heartbeat_gives_up_quickly() {
     send_final(vec![(a.clone(), beat()), (a.clone(), beat()), (a, beat())], "quit");
     assert!(begin.elapsed() < FINAL_TIMEOUT + Duration::from_secs(2), "took {:?}", begin.elapsed());
 }
+
+#[test]
+fn a_reader_that_is_not_connected_is_not_reading() {
+    use crate::reader::{Reader, ReaderStatus, ANTENNA_STATUS_CONNECTED, READER_KIND_ZEBRA, MAX_ANTENNAS};
+    let reader = |status: ReaderStatus| {
+        let r = Reader::new_no_repeaters(1, String::from(READER_KIND_ZEBRA), String::from("Finish"), String::from("127.0.0.1"), 5084, 0).unwrap();
+        *r.antennas.lock().unwrap() = [ANTENNA_STATUS_CONNECTED; MAX_ANTENNAS];
+        *r.status.lock().unwrap() = status;
+        r
+    };
+    // Antennas left over from before it disconnected don't count.
+    assert_eq!(readers_summary(&[reader(ReaderStatus::Disconnected)]), (1, 0, false));
+    assert_eq!(readers_summary(&[reader(ReaderStatus::Disconnected), reader(ReaderStatus::Connected)]), (2, 1, true));
+    assert_eq!(readers_summary(&[]), (0, 0, false));
+}

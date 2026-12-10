@@ -570,3 +570,132 @@ fn the_reconnector_leaves_a_reader_someone_started() {
     _ = reader.disconnect();
     assert!(finishes(&handle));
 }
+
+// ---------------------------------------------------------------- process_tags
+
+fn sighting(chip: u128, rssi: i8, antenna: u16, at: u128) -> TagData {
+    TagData { tag: chip, antenna, rssi, first_seen: at, last_seen: at, reader_time: at, portal_time: at }
+}
+
+fn now_us() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros()
+}
+
+/// Control (read window 2 seconds, decimal chips) and a saver that only queues.
+fn tag_setup(path: &str) -> (Arc<Mutex<control::Control>>, Arc<processor::ReadSaver>, Arc<Mutex<crate::database::sqlite::SQLite>>) {
+    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    let control = Arc::new(Mutex::new(control::Control::new(&mut sq).unwrap()));
+    {
+        let mut c = control.lock().unwrap();
+        c.read_window = 20;
+        c.chip_type = String::from(types::TYPE_CHIP_DEC);
+    }
+    let sqlite = Arc::new(Mutex::new(sq));
+    let saver = Arc::new(processor::ReadSaver::new(sqlite.clone()));
+    (control, saver, sqlite)
+}
+
+#[test]
+fn sightings_in_one_window_make_one_read_with_the_strongest() {
+    let path = "./test_process_tags_window.sqlite";
+    let (control, saver, sqlite) = tag_setup(path);
+    let mut map = HashMap::new();
+    let mut unsaved = Vec::new();
+    // Seen 10 seconds ago, three times within the 2 second window; the middle one is strongest.
+    let start = now_us() - 10_000_000;
+    let mut tags = vec![sighting(1234, -60, 1, start), sighting(1234, -40, 2, start + 500_000), sighting(1234, -55, 3, start + 1_000_000)];
+    let reads = process_tags(&mut map, &mut tags, &mut unsaved, &control, &saver, "Finish").unwrap();
+    // The window ended long ago, so the read comes out straight away.
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].chip(), "1234");
+    assert_eq!(reads[0].antenna(), 2);
+    assert_eq!(reads[0].rssi(), "-40");
+    assert_eq!(reads[0].reader(), "Finish");
+    let at = start + 500_000;
+    assert_eq!((reads[0].seconds(), reads[0].milliseconds()), ((at / 1_000_000) as i64, ((at / 1000) % 1000) as u32));
+    assert!(map.is_empty());
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_chip_still_in_its_window_waits() {
+    let path = "./test_process_tags_wait.sqlite";
+    let (control, saver, sqlite) = tag_setup(path);
+    let mut map = HashMap::new();
+    let mut unsaved = Vec::new();
+    let reads = process_tags(&mut map, &mut vec![sighting(1, -50, 1, now_us())], &mut unsaved, &control, &saver, "Finish").unwrap();
+    assert!(reads.is_empty());
+    assert_eq!(map.len(), 1);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_sighting_after_the_window_starts_a_new_read() {
+    let path = "./test_process_tags_new.sqlite";
+    let (control, saver, sqlite) = tag_setup(path);
+    let mut map = HashMap::new();
+    let mut unsaved = Vec::new();
+    let now = now_us();
+    // First seen 5 seconds ago, then again just now: two separate passes.
+    let mut tags = vec![sighting(7, -50, 1, now - 5_000_000), sighting(7, -45, 1, now)];
+    let reads = process_tags(&mut map, &mut tags, &mut unsaved, &control, &saver, "Finish").unwrap();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].rssi(), "-50");
+    assert_eq!(map.len(), 1, "the second pass waits for its window");
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn hex_chips_are_written_in_hex() {
+    let path = "./test_process_tags_hex.sqlite";
+    let (control, saver, sqlite) = tag_setup(path);
+    control.lock().unwrap().chip_type = String::from(types::TYPE_CHIP_HEX);
+    let mut map = HashMap::new();
+    let mut unsaved = Vec::new();
+    let reads = process_tags(&mut map, &mut vec![sighting(255, -50, 1, now_us() - 10_000_000)], &mut unsaved, &control, &saver, "Finish").unwrap();
+    assert_eq!(reads[0].chip(), "ff");
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_read_is_not_held_when_the_clock_is_set_back() {
+    // A chip first seen an hour "from now": the clock was set back an hour after it
+    // was seen. Before, its read waited until the clock caught up.
+    let path = "./test_process_tags_clock.sqlite";
+    let (control, saver, sqlite) = tag_setup(path);
+    let mut map = HashMap::new();
+    let mut unsaved = Vec::new();
+    let later = now_us() + 3_600_000_000;
+    let reads = process_tags(&mut map, &mut vec![sighting(9, -50, 1, later)], &mut unsaved, &control, &saver, "Finish").unwrap();
+    assert_eq!(reads.len(), 1);
+    assert!(map.is_empty());
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn antenna_states_are_cleared_when_a_reader_disconnects() {
+    // Before, a stopped reader kept showing its antennas as connected.
+    let bench = Bench::new("./test_zebra_antennas_cleared.sqlite");
+    let mut reader = bench.reader();
+    let handle = bench.connect(&mut reader);
+    *reader.antennas.lock().unwrap() = [crate::reader::ANTENNA_STATUS_CONNECTED; MAX_ANTENNAS];
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+    assert_eq!(*reader.antennas.lock().unwrap(), [crate::reader::ANTENNA_STATUS_NONE; MAX_ANTENNAS]);
+}
+
+#[test]
+fn a_new_connection_starts_with_no_antenna_states() {
+    let bench = Bench::new("./test_zebra_antennas_fresh.sqlite");
+    let mut reader = bench.reader();
+    *reader.antennas.lock().unwrap() = [crate::reader::ANTENNA_STATUS_CONNECTED; MAX_ANTENNAS];
+    let handle = bench.connect(&mut reader);
+    assert_eq!(*reader.antennas.lock().unwrap(), [crate::reader::ANTENNA_STATUS_NONE; MAX_ANTENNAS]);
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+}

@@ -110,20 +110,10 @@ impl Heartbeat {
             Ok(c) => (c.name.clone(), c.battery, c.battery_voltage.clone(), c.chip_type.clone(), c.temperature),
             Err(_) => (String::new(), 0, String::new(), String::new(), None),
         };
-        let (mut total, mut connected, mut reading) = (0, 0, false);
-        if let Ok(readers) = self.readers.lock() {
-            for read in readers.iter() {
-                total += 1;
-                if let Some(true) = read.is_connected() {
-                    connected += 1;
-                }
-                if let Ok(ant) = read.antennas.lock() {
-                    if ant.iter().any(|a| *a == reader::ANTENNA_STATUS_CONNECTED) {
-                        reading = true;
-                    }
-                }
-            }
-        }
+        let (total, connected, reading) = match self.readers.lock() {
+            Ok(readers) => readers_summary(&readers),
+            Err(_) => (0, 0, false),
+        };
         let upload_errors = self.upload_info.lock().map(|u| u.total_errors).unwrap_or(0);
         HeartbeatState {
             dev: dev.clone(),
@@ -168,6 +158,26 @@ impl Heartbeat {
         run_loop(&self.signal, INTERVAL, move || this.build());
         println!("Heartbeat thread stopping.");
     }
+}
+
+/// How many readers there are, how many are connected, and whether any connected
+/// reader has an antenna connected. A reader that isn't connected doesn't count as
+/// reading, whatever its antennas last said.
+pub(crate) fn readers_summary(readers: &[Reader]) -> (u32, u32, bool) {
+    let (mut total, mut connected, mut reading) = (0, 0, false);
+    for read in readers {
+        total += 1;
+        if read.is_connected() != Some(true) {
+            continue;
+        }
+        connected += 1;
+        if let Ok(ant) = read.antennas.lock() {
+            if ant.iter().any(|a| *a == reader::ANTENNA_STATUS_CONNECTED) {
+                reading = true;
+            }
+        }
+    }
+    (total, connected, reading)
 }
 
 /// Sends each API its last heartbeat, saying why portal is stopping. The APIs are sent to at the
