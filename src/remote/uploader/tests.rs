@@ -265,6 +265,67 @@ fn an_api_turned_on_later_gets_every_read() {
 }
 
 #[test]
+fn every_enabled_api_gets_every_read() {
+    // The original bug: with more than one Remote API turned on, auto upload sent
+    // nothing that stuck to any of them.
+    let path = "./test_uploader_many_apis.sqlite";
+    let remotes: Vec<_> = (0..3).map(|_| fake_remote(Mode::Ok)).collect();
+    let mut ids = Vec::new();
+    let (up, sqlite) = uploader_with(path, |sq| {
+        for (i, (url, _)) in remotes.iter().enumerate() {
+            ids.push(sq.save_api(&remote(0, &format!("api{i}"), url, true)).unwrap());
+        }
+        sq.save_reads(&test_reads(230)).unwrap();
+    });
+    let run = start(&up);
+    for id in &ids {
+        wait_until_sent(&sqlite, *id);
+    }
+    for (i, (_, batches)) in remotes.iter().enumerate() {
+        assert_eq!(total(batches), 230, "api{i} got every read once");
+    }
+    let saved = sqlite.lock().unwrap().get_all_reads().unwrap();
+    assert!(saved.iter().all(|r| r.uploaded() == read::READ_UPLOADED_TRUE), "every read counts as uploaded once all APIs have it");
+
+    // Reads that come in later go to all of them too.
+    sqlite.lock().unwrap().save_reads(&test_reads(260).split_off(230)).unwrap();
+    up.wake();
+    for id in &ids {
+        wait_until_sent(&sqlite, *id);
+    }
+    for (i, (_, batches)) in remotes.iter().enumerate() {
+        assert_eq!(total(batches), 260, "api{i} got the new reads, and nothing twice");
+    }
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_read_is_not_marked_uploaded_until_every_enabled_api_has_it() {
+    let path = "./test_uploader_partial.sqlite";
+    let down = format!("http://{}/", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let (url_b, _) = fake_remote(Mode::Ok);
+    let mut b = 0;
+    let (up, sqlite) = uploader_with(path, |sq| {
+        sq.save_api(&remote(0, "a", &down, true)).unwrap();
+        b = sq.save_api(&remote(0, "b", &url_b, true)).unwrap();
+        sq.save_reads(&test_reads(40)).unwrap();
+    });
+    let run = start(&up);
+    wait_until_sent(&sqlite, b);
+    let saved = sqlite.lock().unwrap().get_all_reads().unwrap();
+    assert!(saved.iter().all(|r| r.uploaded() == read::READ_UPLOADED_FALSE), "a still needs them");
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn an_api_that_is_down_does_not_stop_the_others() {
     let path = "./test_uploader_one_down.sqlite";
     // Nothing listens here once the listener is dropped.

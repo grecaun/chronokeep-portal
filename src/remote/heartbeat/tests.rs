@@ -139,6 +139,13 @@ fn only_remote_apis_with_heartbeat() {
 }
 
 #[test]
+fn a_turned_off_api_gets_no_heartbeat() {
+    let mut off = api(api::API_TYPE_CHRONOKEEP_REMOTE_SELF, "u", true, "");
+    off.set_enabled(false);
+    assert!(!is_heartbeat_api(&off));
+}
+
+#[test]
 fn device_name_per_api() {
     let apis = vec![
         api(api::API_TYPE_CHRONOKEEP_REMOTE, "a", true, "  Finish Line "),

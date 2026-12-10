@@ -52,7 +52,7 @@ one) using an API key.
 * Changing an API's URI or key counts as a new server, so it's sent every read again.
 
 ### Heartbeats
-For each Remote API with heartbeat turned on, portal sends a heartbeat as soon as it starts
+For each Remote API that is turned on and has heartbeat turned on, portal sends a heartbeat as soon as it starts
 and then every minute: its name (or the API's device name), uptime, battery voltage and
 whether it's charging, upload errors, reader counts, whether it's reading, the chip type, and
 the CPU temperature in °C (left out when it can't be read). When portal is told to stop it sends
@@ -63,8 +63,10 @@ be told apart from a lost connection or a dead battery. A shutdown of the comput
 * **ntfy:** with ntfy turned on, portal posts to an ntfy topic when it starts and shuts down,
   when readers start or stop reading (or fail to start), when the battery is low, and when it
   gets too hot.
-* **Remote API:** portal tells the Remote API when it's shutting down, and, while auto upload
-  is on, passes on its battery and temperature warnings to the first Chronokeep Remote API.
+* **Remote API:** while auto upload is on, portal tells every Chronokeep Remote API that is
+  turned on when it's shutting down, and passes on its battery and temperature warnings.
+
+Nothing is sent to a Remote API that is turned off: no reads, heartbeats or notifications.
 
 ### Temperature
 Every 10 seconds portal reads the CPU temperature from

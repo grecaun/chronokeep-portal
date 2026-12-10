@@ -39,14 +39,15 @@ pub enum Notification {
     Shutdown,
 }
 
-/// Every Chronokeep Remote API saved on the portal.
+/// Every Chronokeep Remote API saved on the portal that is turned on. Nothing is sent
+/// to a turned off API.
 pub fn remote_apis(sqlite: &Arc<Mutex<crate::database::sqlite::SQLite>>) -> Vec<Api> {
     use crate::database::Database;
     use crate::network::api;
     let Ok(sq) = sqlite.lock() else { return Vec::new() };
     match sq.get_apis() {
         Ok(apis) => apis.into_iter()
-            .filter(|a| a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF)
+            .filter(|a| (a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || a.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF) && a.enabled())
             .collect(),
         Err(e) => {
             println!("Error trying to get apis: {e}");
@@ -271,8 +272,12 @@ impl Notifier {
             }
             for (api, note) in api_list.iter() {
                 let url = api.uri();
+                let Some(headers) = construct_api_headers(api.token()) else {
+                    println!("Unable to send a notification to {}: the API key has characters that can't be sent", api.nickname());
+                    continue;
+                };
                 let _ = match http_client.post(format!("{url}notifications/save"))
-                    .headers(construct_api_headers(api.token()))
+                    .headers(headers)
                     .json(&remote::requests::SaveNotificationRequest {
                         notification: RemoteNotification {
                             kind: note.clone(),
@@ -304,11 +309,14 @@ fn construct_headers(priority: u8, tag: String) -> HeaderMap {
     headers
 }
 
-fn construct_api_headers(key: &str) -> HeaderMap {
+/// Headers for a request to a Chronokeep Remote API, or None if the key has characters
+/// a header can't hold (say, a pasted newline). Before, such a key panicked and took the
+/// notifier thread down with it.
+fn construct_api_headers(key: &str) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(AUTHORIZATION, format!("Bearer {key}").parse().unwrap());
-    headers
+    headers.insert(CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
+    headers.insert(AUTHORIZATION, format!("Bearer {key}").parse().ok()?);
+    Some(headers)
 }
 
 #[cfg(test)]

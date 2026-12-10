@@ -198,9 +198,10 @@ pub(crate) fn is_charging(battery: u8) -> bool {
     battery > control::BATTERY_CHARGING_PERCENT
 }
 
-/// Only Chronokeep Remote APIs with heartbeat turned on get heartbeats.
+/// Only Chronokeep Remote APIs that are turned on and have heartbeat turned on get
+/// heartbeats. Nothing is sent to a turned off API.
 pub(crate) fn is_heartbeat_api(api: &Api) -> bool {
-    (api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF) && api.heartbeat()
+    (api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF) && api.enabled() && api.heartbeat()
 }
 
 /// One heartbeat per API. Each API can have its own device name; a blank one

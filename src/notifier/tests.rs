@@ -89,7 +89,7 @@ fn clients_receive(send: impl FnOnce(&ControlSockets)) -> Vec<Vec<String>> {
 }
 
 #[test]
-fn remote_apis_are_every_chronokeep_remote_api() {
+fn remote_apis_are_every_enabled_chronokeep_remote_api() {
     let path = "./test_notifier_remote_apis.sqlite";
     let sqlite = with_two_remote_apis(path);
     let mut tokens: Vec<String> = remote_apis(&sqlite).iter().map(|a| String::from(a.token())).collect();
@@ -112,6 +112,32 @@ fn device_notifications_reach_every_client_and_every_remote_api() {
     assert_eq!(queued_for(&notifier), ["key-1", "key-2"]);
     drop(sqlite);
     _ = fs::remove_file(path);
+}
+
+#[test]
+fn a_turned_off_api_gets_no_notifications() {
+    let path = "./test_notifier_turned_off.sqlite";
+    let sqlite = with_two_remote_apis(path);
+    {
+        let mut sq = sqlite.lock().unwrap();
+        let mut off = sq.get_apis().unwrap().into_iter().find(|a| a.token() == "key-2").unwrap();
+        off.set_enabled(false);
+        sq.save_api(&off).unwrap();
+    }
+    let names: Vec<String> = remote_apis(&sqlite).iter().map(|a| String::from(a.token())).collect();
+    assert_eq!(names, ["key-1"]);
+    let notifier = notifier_for(&sqlite, true);
+    notifier.send_remote_notification(APINotification::HighTemp, &sqlite);
+    assert_eq!(queued_for(&notifier), ["key-1"]);
+    drop(sqlite);
+    _ = fs::remove_file(path);
+}
+
+#[test]
+fn an_api_key_that_cannot_be_sent_is_skipped_not_a_panic() {
+    assert!(construct_api_headers("key\nwith newline").is_none());
+    let headers = construct_api_headers("good-key").unwrap();
+    assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer good-key");
 }
 
 #[test]

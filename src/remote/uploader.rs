@@ -346,7 +346,9 @@ impl Uploader {
                     *failures.entry(api.id()).or_insert(0) += outcome.errors;
                 } else {
                     failures.remove(&api.id());
-                    more_waiting |= full_pass && !outcome.stopped;
+                    // Not when the pass couldn't be recorded: the cursor didn't move, so
+                    // going straight on would send the same reads again with no pause.
+                    more_waiting |= full_pass && !outcome.stopped && recorded;
                 }
                 self.update_control_socks(failures.values().sum());
             }

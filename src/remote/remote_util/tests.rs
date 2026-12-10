@@ -242,6 +242,36 @@ fn saved_reads_upload_without_holding_the_database() {
 }
 
 #[test]
+fn saved_reads_go_to_every_enabled_api() {
+    // The screen's Manual Upload with more than one Remote API turned on.
+    let path = "./test_upload_saved_reads_many.sqlite";
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let (url_a, batches_a) = fake_remote(Mode::Ok);
+    let (url_b, batches_b) = fake_remote(Mode::Ok);
+    let (url_off, batches_off) = fake_remote(Mode::Ok);
+    let ids: Vec<i64> = {
+        let mut sq = sqlite.lock().unwrap();
+        let a = sq.save_api(&Api::new(0, String::from("A"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("ka"), url_a, true, false, String::new())).unwrap();
+        let b = sq.save_api(&Api::new(0, String::from("B"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("kb"), url_b, true, false, String::new())).unwrap();
+        sq.save_api(&Api::new(0, String::from("Off"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("ko"), url_off, false, false, String::new())).unwrap();
+        sq.save_reads(&reads(130)).unwrap();
+        vec![a, b]
+    };
+    assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
+    assert_eq!(*batches_a.lock().unwrap(), vec![100, 30]);
+    assert_eq!(*batches_b.lock().unwrap(), vec![100, 30]);
+    assert!(batches_off.lock().unwrap().is_empty(), "a turned off API gets nothing");
+    let sq = sqlite.lock().unwrap();
+    for id in ids {
+        assert!(sq.get_reads_not_uploaded_to(id, 1000).unwrap().is_empty(), "api {id} recorded every read");
+    }
+    assert!(sq.get_all_reads().unwrap().iter().all(|r| r.uploaded() == read::READ_UPLOADED_TRUE));
+    drop(sq);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn saved_reads_with_no_remote_api_sends_nothing() {
     let path = "./test_upload_saved_reads_none.sqlite";
     let sqlite = Arc::new(Mutex::new(setup_tests(path)));

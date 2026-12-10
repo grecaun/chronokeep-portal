@@ -85,22 +85,7 @@ fn main() {
     if restore {
         match backup::restore_backup() {
             Ok(val) => {
-                for reader in val.readers {
-                    match sqlite.save_reader(&reader) {
-                        Ok(_) => {},
-                        Err(e) => {
-                            println!("error saving reader {e}");
-                        }
-                    }
-                }
-                for a in val.api {
-                    match sqlite.save_api(&a) {
-                        Ok(_) => {},
-                        Err(e) => {
-                            println!("error saving api {e}");
-                        }
-                    }
-                }
+                backup::restore_readers_and_apis(&mut sqlite, &val);
                 match sqlite.set_setting(&setting::Setting::new(
                     String::from(control::SETTING_PORTAL_NAME),
                     val.name

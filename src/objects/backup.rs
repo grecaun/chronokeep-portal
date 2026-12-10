@@ -74,6 +74,38 @@ pub fn restore_backup() -> Result<Backup, &'static str> {
     }
 }
 
+/// Saves the backup's readers and APIs to `sqlite`. Restore runs on a new database, so
+/// each is added as new: the ids in the backup belong to the old database, and saving
+/// with one of them updates a row that doesn't exist here, which saves nothing.
+pub fn restore_readers_and_apis(sqlite: &mut crate::database::sqlite::SQLite, backup: &Backup) {
+    use crate::database::Database;
+    for r in &backup.readers {
+        let mut reader = r.clone();
+        reader.set_id(0);
+        if let Err(e) = sqlite.save_reader(&reader) {
+            println!("error saving reader {e}");
+        }
+    }
+    for a in &backup.api {
+        let new = api::Api::new(
+            0,
+            String::from(a.nickname()),
+            String::from(a.kind()),
+            String::from(a.token()),
+            String::from(a.uri()),
+            a.enabled(),
+            a.heartbeat(),
+            String::from(a.device_name()),
+        );
+        if let Err(e) = sqlite.save_api(&new) {
+            println!("error saving api {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 pub fn save_backup(backup: &Backup, back_path: Option<&str>) {
     let mut path = Path::new(BACKUP_FILE_PATH);
     if let Some(b_path) = back_path {
