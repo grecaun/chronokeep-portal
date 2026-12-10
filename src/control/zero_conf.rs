@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{net::{UdpSocket, Ipv4Addr, SocketAddr}, sync::{Arc, Mutex}, time::Duration, io::ErrorKind, str::FromStr};
+use std::{collections::HashSet, net::{UdpSocket, Ipv4Addr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}, io::ErrorKind, str::FromStr};
 
 use rand::RngExt;
 use socket2::{Socket, Domain, Type, Protocol};
@@ -28,13 +28,39 @@ use super::SETTING_PORTAL_NAME;
 pub const ZERO_CONF_REQUEST: &str = "[DISCOVER_CHRONO_SERVER_REQUEST]";
 pub const ZERO_CONF_MULTICAST_ADDR: &str = "224.0.44.88";
 pub const ZERO_CONF_PORT: u16 = 4488;
+/// How often to look for network interfaces that have come up since the last look.
+const INTERFACE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The addresses in `current` that haven't joined the multicast group yet.
+pub(crate) fn new_interfaces(joined: &HashSet<Ipv4Addr>, current: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut seen = HashSet::new();
+    current.iter().copied()
+        .filter(|ip| !ip.is_loopback() && !joined.contains(ip) && seen.insert(*ip))
+        .collect()
+}
+
+/// This computer's IPv4 addresses.
+fn interface_addresses() -> Vec<Ipv4Addr> {
+    match if_addrs::get_if_addrs() {
+        Ok(addrs) => addrs.into_iter().filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(addr) => Some(addr.ip),
+            _ => None,
+        }).collect(),
+        Err(e) => {
+            println!("Error getting network interfaces: {e}");
+            Vec::new()
+        }
+    }
+}
 
 pub struct ZeroConf {
     sqlite: Arc<Mutex<sqlite::SQLite>>,
     server_id: String,
     control_port: u16,
     keepalive: Arc<Mutex<bool>>,
-    socket: UdpSocket
+    socket: UdpSocket,
+    /// Addresses that have joined the multicast group.
+    joined: Mutex<HashSet<Ipv4Addr>>,
 }
 
 impl ZeroConf {
@@ -87,45 +113,46 @@ impl ZeroConf {
                 return Err("unable to set read timeout")
             }
         }
-        // With multiple interfaces, we should join the multicast on all
-        let addresses = match if_addrs::get_if_addrs() {
-            Ok(addrs) => addrs,
-            Err(e) => {
-                println!("Error getting network interfaces: {e}");
-                return Err("error getting network interfaces")
-            }
-        };
-        for iface in addresses {
-            if let if_addrs::IfAddr::V4(addr) = iface.addr {
-                if addr.is_loopback() == false {
-                    match socket.join_multicast_v4(
-                        &Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR).unwrap(),
-                        &addr.ip
-                    ) {
-                        Ok(_) => {
-                            println!("Successfully joined multicast group on ip {}.", addr.ip);
-                        },
-                        Err(e) => {
-                            println!("Unable to join multicast group. {e}");
-                            return Err("unable to join multicast group")
-                        },
-                    }
-                }
-            }
-        }
         let control_port = *control_port;
-        Ok(ZeroConf {
+        let zero_conf = ZeroConf {
             sqlite,
             server_id,
             control_port,
             keepalive,
-            socket
-        })
+            socket,
+            joined: Mutex::new(HashSet::new()),
+        };
+        zero_conf.join_new_interfaces();
+        Ok(zero_conf)
+    }
+
+    /// Joins the multicast group on every interface that hasn't yet. Run at startup
+    /// and every INTERFACE_CHECK_INTERVAL: portal usually starts before the network is
+    /// up, and before, an interface that came up later was never joined, so portal
+    /// couldn't be found until it restarted. One interface failing no longer turns
+    /// discovery off on the others either.
+    fn join_new_interfaces(&self) {
+        let Ok(multicast) = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR) else { return };
+        let Ok(mut joined) = self.joined.lock() else { return };
+        for ip in new_interfaces(&joined, &interface_addresses()) {
+            match self.socket.join_multicast_v4(&multicast, &ip) {
+                Ok(_) => {
+                    println!("Successfully joined multicast group on ip {ip}.");
+                    joined.insert(ip);
+                },
+                Err(e) => println!("Unable to join multicast group on ip {ip}. {e}"),
+            }
+        }
     }
     
     pub fn run_loop(&self) {
         let mut buffer = [0; 4096];
+        let mut last_interface_check = Instant::now();
         loop {
+            if last_interface_check.elapsed() >= INTERFACE_CHECK_INTERVAL {
+                self.join_new_interfaces();
+                last_interface_check = Instant::now();
+            }
             if let Ok(ka) = self.keepalive.lock() {
                 if *ka == false {
                     break;
@@ -182,31 +209,35 @@ impl ZeroConf {
                 }
             };
         }
-        // Leaving multicast groups, do the opposite of the join
-        match if_addrs::get_if_addrs() {
-            Ok(addrs) => {
-                for iface in addrs {
-                    if let if_addrs::IfAddr::V4(addr) = iface.addr {
-                        if addr.is_loopback() == false {
-                            match self.socket.leave_multicast_v4(
-                                &Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR).unwrap(),
-                                &addr.ip
-                            ) {
-                                Ok(_) => {
-                                    println!("Successfully left multicast group on ip {}.", addr.ip);
-                                },
-                                Err(e) => {
-                                    println!("Unable to leave multicast group. {e}");
-                                },
-                            }
-                        }
-                    }
+        // Leave the multicast group on every interface that joined it.
+        if let Ok(multicast) = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR) {
+            let joined: Vec<Ipv4Addr> = self.joined.lock().map(|j| j.iter().copied().collect()).unwrap_or_default();
+            for ip in joined {
+                match self.socket.leave_multicast_v4(&multicast, &ip) {
+                    Ok(_) => println!("Successfully left multicast group on ip {ip}."),
+                    Err(e) => println!("Unable to leave multicast group. {e}"),
                 }
-            },
-            Err(e) => {
-                println!("Error getting network interfaces: {e}");
             }
-        };
+        }
         println!("Zero Conf Server has shut down.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_interfaces_not_yet_joined_are_joined() {
+        let lan = Ipv4Addr::new(192, 168, 1, 20);
+        let wifi = Ipv4Addr::new(10, 0, 0, 5);
+        let mut joined = HashSet::new();
+        // At boot only the LAN is up.
+        assert_eq!(new_interfaces(&joined, &[Ipv4Addr::LOCALHOST, lan]), [lan]);
+        joined.insert(lan);
+        // Wi-Fi comes up later.
+        assert_eq!(new_interfaces(&joined, &[Ipv4Addr::LOCALHOST, lan, wifi, wifi]), [wifi]);
+        joined.insert(wifi);
+        assert!(new_interfaces(&joined, &[lan, wifi]).is_empty());
     }
 }

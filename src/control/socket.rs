@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{env, io::{ErrorKind, Read}, net::{Shutdown, SocketAddr, TcpListener, TcpStream}, sync::{Arc, Mutex, MutexGuard}, thread::{self, JoinHandle}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{env, io::{ErrorKind, Read}, net::{Shutdown, SocketAddr, TcpListener, TcpStream}, sync::{Arc, Mutex, MutexGuard}, thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime}};
 #[cfg(target_os = "linux")]
 use crate::buttons::Buttons;
 #[cfg(target_os = "linux")]
@@ -581,6 +581,30 @@ fn push_received(pending: &mut Vec<u8>, buffer: &mut String, data: &[u8]) {
 }
 
 /// Ok if a command ran and exited successfully, otherwise an error saying why.
+/// What to do about a client, given when portal last heard from it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ClientKeepalive {
+    Fine,
+    /// Quiet for KEEPALIVE_INTERVAL_SECONDS: send a keepalive.
+    Ask,
+    /// Quiet for twice that: it's gone.
+    Gone,
+}
+
+/// Timed on the monotonic clock. On the wall clock, setting the time forward
+/// disconnected every other client at once, and setting it back stopped portal
+/// noticing a client had gone until the clock caught up.
+pub(crate) fn client_keepalive(last_received_at: Instant, now: Instant) -> ClientKeepalive {
+    let quiet = now.saturating_duration_since(last_received_at);
+    if quiet > Duration::from_secs(2 * KEEPALIVE_INTERVAL_SECONDS) {
+        ClientKeepalive::Gone
+    } else if quiet > Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS) {
+        ClientKeepalive::Ask
+    } else {
+        ClientKeepalive::Fine
+    }
+}
+
 pub(crate) fn command_succeeded(result: std::io::Result<std::process::ExitStatus>) -> Result<(), String> {
     match result {
         Ok(status) if status.success() => Ok(()),
@@ -744,7 +768,7 @@ fn handle_stream(
     let mut pending_bytes: Vec<u8> = Vec::new();
     let mut no_error = true;
     let mut client_disconnected = false;
-    let mut last_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mut last_received_at = Instant::now();
     loop {
         if let Ok(ka) = keepalive.lock() {
             if *ka == false {
@@ -772,15 +796,7 @@ fn handle_stream(
             },
         };
         if size > 0 {
-            last_received_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(time) => {
-                    time.as_secs()
-                },
-                Err(e) => {
-                    println!("Error getting time: {e}");
-                    0
-                }
-            };
+            last_received_at = Instant::now();
             push_received(&mut pending_bytes, &mut buffer, &data[0..size]);
         }
         while let Some(single_line) = take_message(&mut buffer) {
@@ -1760,8 +1776,6 @@ fn handle_stream(
                                 Ok(_) => {
                                     match command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
                                         Ok(_) => {
-                                            // Update last_received_at so the socket doesn't auto close if we jump to the future.
-                                            last_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
                                             no_error = write_time(&client)
                                         },
                                         Err(e) => {
@@ -1834,16 +1848,10 @@ fn handle_stream(
         if client_disconnected {
             break;
         }
-        if let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            // if we haven't received a message in 2 x the keep alive period then we've
-            // probably disconnected
-            if last_received_at + (2*KEEPALIVE_INTERVAL_SECONDS) < time.as_secs() {
-                // and we can exit the loop because we're definitely disconnecting
-                break;
-            // send a keepalive message if we haven't heard from the socket in KEEPALIVE_INTERVAL_SECONDS
-            } else if last_received_at + KEEPALIVE_INTERVAL_SECONDS < time.as_secs() {
-                no_error = write_keepalive(&client) && no_error;
-            }
+        match client_keepalive(last_received_at, Instant::now()) {
+            ClientKeepalive::Gone => break,
+            ClientKeepalive::Ask => no_error = write_keepalive(&client) && no_error,
+            ClientKeepalive::Fine => {},
         }
         // check if we've encountered an error
         // exit the loop if we have

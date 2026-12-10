@@ -62,3 +62,17 @@ fn a_gone_client_is_unsubscribed_and_others_still_get_reads() {
     rb.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(BufReader::new(rb).lines().map_while(|l| l.ok()).count(), 1);
 }
+
+#[test]
+fn a_quiet_client_is_asked_then_dropped() {
+    use crate::control::socket::{client_keepalive, ClientKeepalive, KEEPALIVE_INTERVAL_SECONDS};
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let after = |secs: u64| start + Duration::from_secs(secs);
+    assert_eq!(client_keepalive(start, start), ClientKeepalive::Fine);
+    assert_eq!(client_keepalive(start, after(KEEPALIVE_INTERVAL_SECONDS)), ClientKeepalive::Fine);
+    assert_eq!(client_keepalive(start, after(KEEPALIVE_INTERVAL_SECONDS + 1)), ClientKeepalive::Ask);
+    assert_eq!(client_keepalive(start, after(2 * KEEPALIVE_INTERVAL_SECONDS + 1)), ClientKeepalive::Gone);
+    // Heard from "after" now can't happen on this clock; it isn't counted as quiet.
+    assert_eq!(client_keepalive(after(100), start), ClientKeepalive::Fine);
+}

@@ -106,9 +106,11 @@ impl AutoConnector {
         }
         println!("Auto connect is done waiting. Connecting now.");
         let mut unable_to_connect = false;
+        let mut attempted = false;
         if let Ok(mut readers) = self.readers.lock() {
             for reader in readers.iter_mut() {
                 if reader.auto_connect() == AUTO_CONNECT_TRUE {
+                    attempted = true;
                     println!("Connecting to reader {}.", reader.nickname());
                     reader.set_control_sockets(self.control_sockets.clone());
                     reader.set_readers(self.readers.clone());
@@ -150,17 +152,24 @@ impl AutoConnector {
             }
         }
         println!("All done connecting to readers.");
-        if unable_to_connect {
+        if let Some(note) = startup_notification(attempted, unable_to_connect) {
             let date_time: DateTime<Local> = SystemTime::now().into();
-            self.notifier.send_notification(notifier::Notification::UnableToStartReading, format!("{}", date_time.format("%Y/%m/%d %T")));
-        } else {
-            let date_time: DateTime<Local> = SystemTime::now().into();
-            self.notifier.send_notification(notifier::Notification::StartReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+            self.notifier.send_notification(note, format!("{}", date_time.format("%Y/%m/%d %T")));
         }
         self.sound.notify_custom(SoundType::StartupFinished);
         if let Ok(mut state) = self.state.lock() {
             *state = State::Finished
         }
+    }
+}
+
+/// What to tell ntfy once auto connect is done. Nothing when no reader was set to
+/// connect: before, every startup said portal had connected to the reader.
+fn startup_notification(attempted: bool, unable_to_connect: bool) -> Option<notifier::Notification> {
+    match (attempted, unable_to_connect) {
+        (false, _) => None,
+        (true, true) => Some(notifier::Notification::UnableToStartReading),
+        (true, false) => Some(notifier::Notification::StartReading),
     }
 }
 
@@ -209,6 +218,14 @@ mod tests {
     fn restart_long_after_boot_waits_minimum() {
         assert_eq!(startup_wait(false, Some(Duration::from_secs(3600))), MINIMUM_WAIT);
         assert_eq!(startup_wait(false, Some(FULL)), MINIMUM_WAIT);
+    }
+
+    #[test]
+    fn startup_says_nothing_when_no_reader_connects_automatically() {
+        use notifier::Notification;
+        assert!(startup_notification(false, false).is_none());
+        assert!(matches!(startup_notification(true, false), Some(Notification::StartReading)));
+        assert!(matches!(startup_notification(true, true), Some(Notification::UnableToStartReading)));
     }
 
     #[test]
