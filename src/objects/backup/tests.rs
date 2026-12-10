@@ -31,7 +31,7 @@ fn backup() -> Backup {
             {"id": 7, "nickname": "Start", "kind": "ZEBRA", "ip_address": "192.168.1.251", "port": 5084, "auto_connect": 0}
         ],
         "api": [
-            {"id": 2, "nickname": "Main", "kind": "CHRONOKEEP_REMOTE", "token": "k1", "uri": "https://api.chronokeep.com/", "enabled": true, "heartbeat": true, "device_name": "fin"},
+            {"id": 2, "nickname": "Main", "kind": "CHRONOKEEP_REMOTE", "token": "k1", "uri": "https://remote.chronokeep.com/", "enabled": true, "heartbeat": true, "device_name": "fin"},
             {"id": 5, "nickname": "Self", "kind": "CHRONOKEEP_REMOTE_SELF", "token": "k2", "uri": "http://10.0.0.2/", "enabled": false, "heartbeat": false, "device_name": ""}
         ]
     }"#).unwrap()
@@ -57,9 +57,27 @@ fn restoring_into_a_new_database_saves_every_reader_and_api() {
     apis.sort_by(|a, b| a.nickname().cmp(b.nickname()));
     assert_eq!(apis.len(), 2);
     assert_eq!((apis[0].nickname(), apis[0].token(), apis[0].uri(), apis[0].enabled(), apis[0].heartbeat(), apis[0].device_name()),
-        ("Main", "k1", "https://api.chronokeep.com/", true, true, "fin"));
+        ("Main", "k1", "https://remote.chronokeep.com/", true, true, "fin"));
     assert_eq!((apis[1].nickname(), apis[1].token(), apis[1].uri(), apis[1].enabled(), apis[1].heartbeat(), apis[1].device_name()),
         ("Self", "k2", "http://10.0.0.2/", false, false, ""));
+    drop(sq);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn restored_apis_get_the_same_address_rule_as_saving_one() {
+    let path = "./test_backup_api_address.sqlite";
+    let mut sq = setup_tests(path);
+    let mut b = backup();
+    b.api = serde_json::from_str(r#"[
+        {"id": 2, "nickname": "Main", "kind": "CHRONOKEEP_REMOTE", "token": "k1", "uri": "", "enabled": true, "heartbeat": true, "device_name": ""},
+        {"id": 5, "nickname": "Self", "kind": "CHRONOKEEP_REMOTE_SELF", "token": "k2", "uri": " http://10.0.0.2:8181 ", "enabled": true, "heartbeat": false, "device_name": ""}
+    ]"#).unwrap();
+    restore_readers_and_apis(&mut sq, &b);
+    let mut apis = sq.get_apis().unwrap();
+    apis.sort_by(|a, b| a.nickname().cmp(b.nickname()));
+    assert_eq!(apis[0].uri(), crate::network::api::API_URI_CHRONOKEEP_REMOTE);
+    assert_eq!(apis[1].uri(), "http://10.0.0.2:8181/");
     drop(sq);
     _ = std::fs::remove_file(path);
 }

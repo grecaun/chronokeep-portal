@@ -97,7 +97,10 @@ pub fn restore_readers_and_apis(sqlite: &mut crate::database::sqlite::SQLite, ba
             String::from(a.nickname()),
             String::from(a.kind()),
             String::from(a.token()),
-            String::from(a.uri()),
+            // The same address rule as saving an API from the app: Chronokeep Remote
+            // gets its own address, and others end in "/". Before, a backup's address
+            // was saved as it was, so one without the "/" broke uploads.
+            crate::control::socket::api_uri(a.kind(), a.uri()),
             a.enabled(),
             a.heartbeat(),
             String::from(a.device_name()),

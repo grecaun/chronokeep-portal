@@ -103,7 +103,7 @@ impl Notifier {
             notifications.push((note, time, 0));
         }
         let (lock, cvar) = &*self.waiter;
-        let mut waiting = lock.lock().unwrap();
+        let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
         *waiting = false;
         cvar.notify_one();
         drop(waiting);
@@ -146,7 +146,7 @@ impl Notifier {
             notifications.push((api.clone(), note));
         }
         let (lock, cvar) = &*self.waiter;
-        let mut waiting = lock.lock().unwrap();
+        let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
         *waiting = false;
         cvar.notify_one();
         drop(waiting);
@@ -281,7 +281,7 @@ impl Notifier {
                     }
                 };
                 if enabled && !url.is_empty() && !topic.is_empty() {
-                    let mut request = http_client.post(format!("{}{}", url, topic))
+                    let mut request = http_client.post(ntfy_address(&url, &topic))
                         .headers(construct_headers(priority, tag))
                         .body(message);
                     // Log in only when a username is set. Before, nothing was sent without
@@ -345,6 +345,16 @@ impl Notifier {
             }
         }
     }
+}
+
+/// Where to post a notification for `topic` on the ntfy server at `url`. Saving the
+/// address from the app adds the "/" between them, but one from a restored backup or
+/// an older portal might not have it, and the address and topic then ran together
+/// ("https://ntfy.shfinish"), so no notification arrived.
+pub(crate) fn ntfy_address(url: &str, topic: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let topic = topic.trim().trim_start_matches('/');
+    format!("{url}/{topic}")
 }
 
 fn construct_headers(priority: u8, tag: String) -> HeaderMap {

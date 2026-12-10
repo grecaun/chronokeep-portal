@@ -292,3 +292,10 @@ fn ntfy_without_a_login_is_still_sent() {
 fn ntfy_with_a_login_logs_in() {
     assert_eq!(ntfy_with_login("./test_ntfy_login.sqlite", "portal", "secret"), [(String::from("POST /finish HTTP/1.1"), true)]);
 }
+
+#[test]
+fn the_ntfy_address_and_topic_are_joined_with_one_slash() {
+    assert_eq!(ntfy_address("https://ntfy.sh/", "finish"), "https://ntfy.sh/finish");
+    assert_eq!(ntfy_address("https://ntfy.sh", "finish"), "https://ntfy.sh/finish");
+    assert_eq!(ntfy_address(" https://ntfy.sh/ ", " /finish "), "https://ntfy.sh/finish");
+}
