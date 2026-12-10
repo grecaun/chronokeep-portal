@@ -89,6 +89,17 @@ pub(crate) fn beep_ignore_step(current: u16, up: bool) -> u16 {
     if up { (current + 5).min(crate::defaults::MAX_BEEP_IGNORE) } else { current.saturating_sub(5) }
 }
 
+/// Characters on one line of the screen.
+pub const LINE_WIDTH: usize = 20;
+
+/// `line` cut or padded to exactly one screen line. The screen's lines are written
+/// one after another, so a longer one (a long reader or portal name) ran into the
+/// next and scrambled everything shown after it.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn fit_line(line: &str) -> String {
+    line.chars().chain(std::iter::repeat(' ')).take(LINE_WIDTH).collect()
+}
+
 /// Days in `month` (1 to 12) of `year`.
 #[cfg_attr(not(target_os = "linux"), allow(unused))]
 pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
@@ -103,6 +114,15 @@ pub(crate) fn days_in_month(year: u16, month: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_line_is_one_screen_line() {
+        assert_eq!(fit_line("Finish"), "Finish              ");
+        assert_eq!(fit_line("A very long reader name indeed"), "A very long reader n");
+        assert_eq!(fit_line(""), " ".repeat(LINE_WIDTH));
+        // Counted in characters, not bytes.
+        assert_eq!(fit_line("Café").chars().count(), LINE_WIDTH);
+    }
 
     #[test]
     fn days_in_each_month() {

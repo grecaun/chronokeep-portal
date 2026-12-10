@@ -105,6 +105,10 @@ pub struct Reader {
     readers: Arc<Mutex<Vec<Reader>>>,
     #[serde(skip)]
     uploader: Option<Arc<uploader::Uploader>>,
+    /// Set when the reader is asked to stop (and cleared when it's started), so a
+    /// reconnector waiting to try again leaves it stopped.
+    #[serde(skip)]
+    stop_requested: bool,
 }
 
 impl Clone for Reader {
@@ -125,7 +129,8 @@ impl Clone for Reader {
             control_sockets: self.control_sockets.clone(),
             read_repeaters: self.read_repeaters.clone(),
             readers: self.readers.clone(),
-            uploader: self.uploader.clone()
+            uploader: self.uploader.clone(),
+            stop_requested: self.stop_requested,
         }
     }
 }
@@ -155,7 +160,8 @@ impl Reader {
             read_repeaters: Arc::new(Mutex::new(Default::default())),
             antennas: Arc::new(Mutex::new([0;MAX_ANTENNAS])),
             readers: Arc::new(Mutex::new(Vec::new())),
-            uploader: None
+            uploader: None,
+            stop_requested: false,
         }
     }
 
@@ -206,7 +212,8 @@ impl Reader {
                     read_repeaters,
                     antennas: Arc::new(Mutex::new([0;MAX_ANTENNAS])),
                     readers,
-                    uploader: None
+                    uploader: None,
+                    stop_requested: false,
                 })
             },
             READER_KIND_IMPINJ => return Err(DBError::DataRetrievalError(String::from("not yet implemented"))),
@@ -307,12 +314,27 @@ impl Reader {
         self.is_connected()
     }
 
+    /// Stops the reader and keeps it stopped: a reconnector waiting to try again
+    /// leaves it alone. Before, one could reconnect a reader after Stop, or while
+    /// portal was shutting down.
     pub fn disconnect(&mut self) -> Result<(), &'static str> {
+        self.stop_requested = true;
+        self.drop_connection();
+        Ok(())
+    }
+
+    /// Whether the reader was asked to stop since it was last started.
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// Ends the current connection without asking for the reader to stay stopped,
+    /// for the reconnector giving up on one of its own attempts.
+    pub(crate) fn drop_connection(&mut self) {
         _ = self.stop();
         if let Ok(mut keepalive) = self.keepalive.lock() {
             *keepalive = false;
         };
-        Ok(())
     }
 
     pub fn send(&mut self, buf: &[u8]) -> Result<(), &'static str> {

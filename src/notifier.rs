@@ -280,12 +280,17 @@ impl Notifier {
                         format!("{time} - {name} is shutting down.")
                     }
                 };
-                if enabled && !url.is_empty() && !topic.is_empty() && !user.is_empty() && !pass.is_empty() {
-                    match http_client.post(format!("{}{}", url, topic))
+                if enabled && !url.is_empty() && !topic.is_empty() {
+                    let mut request = http_client.post(format!("{}{}", url, topic))
                         .headers(construct_headers(priority, tag))
-                        .basic_auth(user, Some(pass))
-                        .body(message)
-                        .send() {
+                        .body(message);
+                    // Log in only when a username is set. Before, nothing was sent without
+                    // both a username and password, so a topic open to anyone (as ntfy.sh
+                    // allows) never got any notifications.
+                    if !user.is_empty() {
+                        request = request.basic_auth(user, Some(pass));
+                    }
+                    match request.send() {
                             Ok(resp) => {
                                 match resp.status() {
                                     reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT => {}, // success

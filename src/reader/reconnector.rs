@@ -122,6 +122,10 @@ impl Reconnector {
                 // The reader was removed; nothing to reconnect.
                 return Attempt::HandedOff
             };
+            if readers[ix].stop_requested() {
+                println!("Reader {} was stopped; not reconnecting.", readers[ix].nickname());
+                return Attempt::HandedOff
+            }
             if started_elsewhere(&readers[ix], self.own_status.as_ref()) {
                 println!("Reader {} was started again while waiting to reconnect.", readers[ix].nickname());
                 return Attempt::HandedOff
@@ -192,9 +196,8 @@ impl Reconnector {
         println!("Reader didn't finish connecting within {CONNECT_WAIT_SECONDS} seconds.");
         if let Ok(mut readers) = self.readers.lock() {
             if let Some(reader) = readers.iter_mut().find(|x| x.id() == self.id) {
-                if reader.disconnect().is_err() {
-                    eprintln!("error attempting to disconnect from reader before reconnect attempt")
-                }
+                // Not disconnect(): that would count as being asked to stop.
+                reader.drop_connection();
             }
         }
         Attempt::Failed

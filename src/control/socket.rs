@@ -1067,10 +1067,12 @@ fn handle_stream(
                                     match u_readers.iter().position(|x| x.id() == id) {
                                         Some(ix) => {
                                             let mut reader = u_readers.remove(ix);
-                                            match reader.stop() {
-                                                Ok(_) => {},
-                                                Err(e) => {
-                                                    println!("Error connecting to reader: {e}");
+                                            // Only a reader that's reading has reading to stop. Stopping one
+                                            // still connecting used to be reported as an error, though the
+                                            // disconnect below stops it.
+                                            if reader.is_reading() == Some(true) {
+                                                if let Err(e) = reader.stop() {
+                                                    println!("Error stopping reader: {e}");
                                                     no_error = write_error(&client, errors::Errors::ReaderConnection {
                                                         message: format!("error stopping reader: {e}")
                                                     });
@@ -1211,15 +1213,15 @@ fn handle_stream(
                                                 }
                                             }
                                         }
-                                        if reader.is_connected() == Some(true) {
-                                            match reader.disconnect() {
-                                                Ok(_) => {},
-                                                Err(e) => {
-                                                    println!("Error connecting to reader: {e}");
-                                                    no_error = write_error(&client, errors::Errors::ReaderConnection {
-                                                        message: format!("error discconnecting reader: {e}")
-                                                    });
-                                                }
+                                        // Every reader, not only connected ones: one still connecting,
+                                        // or waiting to reconnect, would otherwise start reading after.
+                                        match reader.disconnect() {
+                                            Ok(_) => {},
+                                            Err(e) => {
+                                                println!("Error disconnecting reader: {e}");
+                                                no_error = write_error(&client, errors::Errors::ReaderConnection {
+                                                    message: format!("error disconnecting reader: {e}")
+                                                });
                                             }
                                         }
                                         u_readers.push(reader);

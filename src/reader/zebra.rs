@@ -158,6 +158,7 @@ pub fn connect(
                 *old = false;
             }
             reader.keepalive = Arc::new(sync::Mutex::new(true));
+            reader.stop_requested = false;
             // The first request goes out once the reader says it accepted the connection.
             reader.status = Arc::new(sync::Mutex::new(ReaderStatus::ConnectingKeepalive));
             // Antenna states too, so one from the last connection can't show for this one.

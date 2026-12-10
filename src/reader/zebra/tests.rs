@@ -699,3 +699,93 @@ fn a_new_connection_starts_with_no_antenna_states() {
     _ = reader.disconnect();
     assert!(finishes(&handle));
 }
+
+// ---------------------------------------------------------------- staying stopped
+
+impl Bench {
+    /// A reconnector for reader 1 in `readers`.
+    fn reconnector(&self, readers: &Arc<Mutex<Vec<super::super::Reader>>>) -> crate::reader::reconnector::Reconnector {
+        use crate::remote::uploader::{Uploader, Status, info::UploadInfo};
+        let uploader = Arc::new(Uploader::new(
+            Arc::new(Mutex::new(true)),
+            self.sqlite.clone(),
+            Arc::new(Mutex::new(Default::default())),
+            self.control.clone(),
+            Arc::new(Mutex::new(UploadInfo::new(Status::Unknown, 0, 0))),
+        ));
+        crate::reader::reconnector::Reconnector::new(
+            readers.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Default::default())),
+            Arc::new(Mutex::new([false; MAX_CONNECTED])),
+            self.control.clone(),
+            self.sqlite.clone(),
+            self.saver.clone(),
+            self.sound.clone(),
+            1,
+            1,
+            self.notifier.clone(),
+            uploader,
+        )
+    }
+}
+
+#[test]
+fn stopping_a_reader_keeps_it_stopped_until_started() {
+    let bench = Bench::new("./test_zebra_stop_requested.sqlite");
+    let mut reader = bench.reader();
+    assert!(!reader.stop_requested());
+    let handle = bench.connect(&mut reader);
+    assert!(!reader.stop_requested());
+    _ = reader.disconnect();
+    assert!(reader.stop_requested());
+    assert!(finishes(&handle));
+    // The reconnector giving up on its own attempt isn't a request to stop.
+    let mut other = bench.reader();
+    other.drop_connection();
+    assert!(!other.stop_requested());
+    // Starting it again clears it.
+    let handle = bench.connect(&mut reader);
+    assert!(!reader.stop_requested());
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+}
+
+#[test]
+fn the_reconnector_leaves_a_stopped_reader_stopped() {
+    // Before, a reconnector waiting between attempts reconnected a reader after
+    // Stop or Stop All, or while portal was shutting down.
+    let bench = Bench::new("./test_zebra_reconnect_stopped.sqlite");
+    let readers = Arc::new(Mutex::new(vec![bench.reader()]));
+    readers.lock().unwrap()[0].disconnect().unwrap();
+    let rec = bench.reconnector(&readers);
+    let begin = Instant::now();
+    let done = thread::spawn(move || rec.run());
+    while !done.is_finished() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "the reconnector gave up straight away");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let r = &readers.lock().unwrap()[0];
+    assert_eq!(*r.status.lock().unwrap(), ReaderStatus::Disconnected, "no connection was started");
+    assert!(r.stop_requested());
+}
+
+#[test]
+fn the_reconnector_reconnects_a_reader_that_dropped() {
+    // The same, but the connection was lost rather than stopped: it does reconnect.
+    let bench = Bench::new("./test_zebra_reconnect_dropped.sqlite");
+    let readers = Arc::new(Mutex::new(vec![bench.reader()]));
+    let rec = bench.reconnector(&readers);
+    thread::spawn(move || rec.run());
+    let begin = Instant::now();
+    loop {
+        let busy = readers.lock().unwrap()[0].is_busy() == Some(true);
+        if busy {
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(5), "the reconnector started a connection");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Stop it, as Stop All does; the reconnector's attempt ends with it.
+    readers.lock().unwrap()[0].disconnect().unwrap();
+}

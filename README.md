@@ -62,7 +62,8 @@ be told apart from a lost connection or a dead battery. A shutdown of the comput
 ### Notifications
 * **ntfy:** with ntfy turned on, portal posts to an ntfy topic when it starts and shuts down,
   when readers start or stop reading (or fail to start), when the battery is low, and when it
-  gets too hot.
+  gets too hot. It needs the ntfy URL and topic; it logs in only when a username is set, so a
+  topic anyone can post to works without one.
 * **Remote API:** while auto upload is on, portal tells every Chronokeep Remote API that is
   turned on when it's shutting down, and passes on its battery and temperature warnings.
 

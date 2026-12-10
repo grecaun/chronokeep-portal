@@ -62,7 +62,7 @@ impl CharacterDisplay {
             messages.push(info.main_menu[0].clone());
             messages.push(info.main_menu[2].clone());
             for msg in &*messages {
-                let _ = write!(lcd, "{msg}");
+                let _ = write!(lcd, "{}", crate::screen::fit_line(msg));
             }
         }
         self.year = date_time.year() as u16;
@@ -610,13 +610,10 @@ impl CharacterDisplay {
                                                                     }
                                                                 }
                                                             }
-                                                            if reader.is_connected() == Some(true) {
-                                                                match reader.disconnect() {
-                                                                    Ok(_) => {},
-                                                                    Err(e) => {
-                                                                        println!("Error disconnecting reader: {e}");
-                                                                    }
-                                                                }
+                                                            // Every reader, so one still connecting or waiting to
+                                                            // reconnect doesn't start reading afterwards.
+                                                            if let Err(e) = reader.disconnect() {
+                                                                println!("Error disconnecting reader: {e}");
                                                             }
                                                             u_readers.push(reader);
                                                         }
@@ -1430,7 +1427,7 @@ impl CharacterDisplay {
                 }
             }
             for msg in &*messages {
-                let _ = write!(lcd, "{msg}");
+                let _ = write!(lcd, "{}", crate::screen::fit_line(msg));
             }
             thread::sleep(Duration::from_millis(100));
         } // End processing loop

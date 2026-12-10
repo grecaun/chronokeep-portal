@@ -217,3 +217,78 @@ fn without_auto_upload_only_clients_are_told() {
     drop(sqlite);
     _ = fs::remove_file(path);
 }
+
+/// A pretend ntfy server. Returns its URL and, for each request, its request line and
+/// whether it came with a login.
+fn fake_ntfy() -> (String, Arc<Mutex<Vec<(String, bool)>>>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let t_got = got.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let (mut length, mut auth) = (0usize, false);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                auth |= lower.starts_with("authorization: basic ");
+            }
+            let mut body = vec![0u8; length];
+            _ = reader.read_exact(&mut body);
+            t_got.lock().unwrap().push((String::from(first.trim()), auth));
+            _ = out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (url, got)
+}
+
+/// Sends one ntfy notification with the given login and returns what the server got.
+fn ntfy_with_login(path: &str, user: &str, pass: &str) -> Vec<(String, bool)> {
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let (url, got) = fake_ntfy();
+    let mut control = Control::new(&mut sqlite.lock().unwrap()).unwrap();
+    control.enable_ntfy = true;
+    control.ntfy_url = url;
+    control.ntfy_topic = String::from("finish");
+    control.ntfy_user = String::from(user);
+    control.ntfy_pass = String::from(pass);
+    let notifier = Notifier::new(Arc::new(Mutex::new(false)), Arc::new(Mutex::new(control)));
+    let mut runner = notifier.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        runner.run();
+        _ = done_tx.send(());
+    });
+    notifier.send_notification(Notification::Start, String::from("2026/12/09 10:00:00"));
+    notifier.stop();
+    done_rx.recv_timeout(Duration::from_secs(10)).expect("the notifier stopped");
+    drop(sqlite);
+    _ = fs::remove_file(path);
+    let out = got.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn ntfy_without_a_login_is_still_sent() {
+    // Before, nothing was sent unless both a username and password were set.
+    assert_eq!(ntfy_with_login("./test_ntfy_no_login.sqlite", "", ""), [(String::from("POST /finish HTTP/1.1"), false)]);
+}
+
+#[test]
+fn ntfy_with_a_login_logs_in() {
+    assert_eq!(ntfy_with_login("./test_ntfy_login.sqlite", "portal", "secret"), [(String::from("POST /finish HTTP/1.1"), true)]);
+}
