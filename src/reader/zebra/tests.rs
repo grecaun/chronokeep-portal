@@ -59,7 +59,7 @@ fn send(reader: &mut TcpStream, bytes: &[u8]) {
 
 fn read_once(portal: &mut TcpStream, pending: &mut Vec<u8>) -> Result<ReadData, std::io::Error> {
     let buf: &mut [u8; BUFFER_SIZE] = &mut [0; BUFFER_SIZE];
-    read(portal, buf, pending, 0)
+    read(portal, buf, pending)
 }
 
 /// The type and id of the next message the reader gets from portal.
@@ -183,7 +183,7 @@ fn keepalives_are_answered_with_their_id() {
     let mut pending = Vec::new();
     send(&mut reader, &message(message_types::KEEPALIVE, 4321, &[]));
     let data = read_once(&mut portal, &mut pending).unwrap();
-    assert!(data.last_ka_received_at > 0);
+    assert!(data.keepalive_received);
     assert_eq!(received(&mut reader), (message_types::KEEPALIVE_ACK, 4321));
 }
 
@@ -788,4 +788,24 @@ fn the_reconnector_reconnects_a_reader_that_dropped() {
     }
     // Stop it, as Stop All does; the reconnector's attempt ends with it.
     readers.lock().unwrap()[0].disconnect().unwrap();
+}
+
+#[test]
+fn a_keepalive_is_lost_only_after_the_timeout() {
+    let start = Instant::now();
+    let after = |secs: u64| start + Duration::from_secs(secs);
+    assert!(!keepalive_lost(start, start));
+    assert!(!keepalive_lost(start, after(KEEPALIVE_TIMEOUT_SECONDS)));
+    assert!(keepalive_lost(start, after(KEEPALIVE_TIMEOUT_SECONDS + 1)));
+    // A keepalive "after" now, as can't happen on this clock, isn't counted as lost.
+    assert!(!keepalive_lost(after(10), start));
+}
+
+#[test]
+fn other_messages_are_not_keepalives() {
+    let (mut portal, mut reader) = pair();
+    let mut pending = Vec::new();
+    send(&mut reader, &message(message_types::RO_ACCESS_REPORT, 1, &[]));
+    let data = read_once(&mut portal, &mut pending).unwrap();
+    assert!(!data.keepalive_received);
 }

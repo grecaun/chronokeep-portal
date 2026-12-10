@@ -243,3 +243,21 @@ fn a_reader_that_is_not_connected_is_not_reading() {
     assert_eq!(readers_summary(&[reader(ReaderStatus::Disconnected), reader(ReaderStatus::Connected)]), (2, 1, true));
     assert_eq!(readers_summary(&[]), (0, 0, false));
 }
+
+#[test]
+fn uptime_counts_from_start_whatever_the_clock_says() {
+    // Before, uptime came from the wall clock, so setting the time back made it negative.
+    let path = "./test_heartbeat_uptime.sqlite";
+    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    let control = Arc::new(Mutex::new(crate::control::Control::new(&mut sq).unwrap()));
+    let mut hb = Heartbeat::new(
+        control,
+        Arc::new(Mutex::new(sq)),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(crate::remote::uploader::info::UploadInfo::new(crate::remote::uploader::Status::Unknown, 0, 0))),
+    );
+    hb.started = Instant::now() - Duration::from_secs(90);
+    assert_eq!(hb.state().uptime, 90);
+    drop(hb);
+    _ = std::fs::remove_file(path);
+}

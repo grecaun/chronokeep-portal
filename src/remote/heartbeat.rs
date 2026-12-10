@@ -61,7 +61,9 @@ impl StopSignal {
 
 #[derive(Clone)]
 pub struct Heartbeat {
-    start_time: i64,
+    /// When portal started, on the monotonic clock so setting the time doesn't change
+    /// the uptime (setting it back used to make it negative).
+    started: Instant,
     signal: Arc<StopSignal>,
     control: Arc<Mutex<control::Control>>,
     sqlite: Arc<Mutex<sqlite::SQLite>>,
@@ -77,7 +79,7 @@ impl Heartbeat {
         upload_info: Arc<Mutex<UploadInfo>>
     ) -> Self {
         Heartbeat {
-            start_time: chrono::Utc::now().timestamp_millis(),
+            started: Instant::now(),
             signal: Arc::new(StopSignal::default()),
             control,
             sqlite,
@@ -119,7 +121,7 @@ impl Heartbeat {
             dev: dev.clone(),
             location: dev,
             now,
-            uptime: (now - self.start_time) / 1000, // Uptime in seconds
+            uptime: self.started.elapsed().as_secs() as i64, // Uptime in seconds
             battery: voltage,
             charging: is_charging(bat),
             hash: format!("Chronokeep Portal v{}", env!("CARGO_PKG_VERSION")),

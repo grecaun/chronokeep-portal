@@ -65,7 +65,8 @@ struct ReadData {
     tags: Vec<TagData>,
     antenna_data: bool,
     antennas: [u8;MAX_ANTENNAS],
-    last_ka_received_at: u64,
+    /// A keepalive came in with this read.
+    keepalive_received: bool,
     /// (message type, message id, success) for each response read.
     status_messages: Vec<(u16, u32, bool)>,
     events: Vec<parse::ReaderEvents>,
@@ -92,8 +93,12 @@ pub(crate) fn box_antenna_id(id: u16) -> u16 {
     box_antenna_index(id as usize - 1) as u16 + 1
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+/// True once no keepalive has come for KEEPALIVE_TIMEOUT_SECONDS. Timed on the
+/// monotonic clock: on the wall clock, setting the time forward while reading made
+/// every reader look silent (so it was dropped, with a "disconnected" alert), and
+/// setting it back hid a lost connection until the clock caught up.
+pub(crate) fn keepalive_lost(last_keepalive: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_keepalive) > Duration::from_secs(KEEPALIVE_TIMEOUT_SECONDS)
 }
 
 fn now_micros() -> u128 {
@@ -202,7 +207,7 @@ pub fn connect(
                 let mut pending: Vec<u8> = Vec::new();
                 let mut read_map: HashMap<u128, (u128, TagData)> = HashMap::new();
                 let mut count: usize = 0;
-                let mut last_ka_received_at = now_secs();
+                let mut last_keepalive = Instant::now();
                 let mut reconnect = false;
                 let mut unsaved_reads: Vec<read::Read> = Vec::new();
                 // Failed attempts at the current connect step.
@@ -233,7 +238,7 @@ pub fn connect(
                     if let Ok(stat) = t_reader_status.lock()  {
                         starting_status = stat.clone();
                     }
-                    match read(&mut t_stream, buf, &mut pending, last_ka_received_at) {
+                    match read(&mut t_stream, buf, &mut pending) {
                         Ok(data) => {
                             // Events first: the reader accepting the connection comes before anything else.
                             let mut closed = false;
@@ -345,8 +350,8 @@ pub fn connect(
                                     }
                                 }
                             }
-                            if last_ka_received_at < data.last_ka_received_at {
-                                last_ka_received_at = data.last_ka_received_at
+                            if data.keepalive_received {
+                                last_keepalive = Instant::now();
                             }
                             if closed {
                                 reconnect = may_reconnect(&t_reader_status);
@@ -354,7 +359,7 @@ pub fn connect(
                                 notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
                                 break;
                             }
-                            if now_secs().saturating_sub(KEEPALIVE_TIMEOUT_SECONDS) > last_ka_received_at {
+                            if keepalive_lost(last_keepalive, Instant::now()) {
                                 println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
                                 reconnect = may_reconnect(&t_reader_status);
                                 break;
@@ -388,7 +393,7 @@ pub fn connect(
                                         },
                                         Err(e) => println!("Error processing tags. {e}"),
                                     }
-                                    if now_secs().saturating_sub(KEEPALIVE_TIMEOUT_SECONDS) > last_ka_received_at {
+                                    if keepalive_lost(last_keepalive, Instant::now()) {
                                         println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
                                         reconnect = may_reconnect(&t_reader_status);
                                         let date_time: DateTime<Local> = SystemTime::now().into();
@@ -445,7 +450,7 @@ pub fn connect(
                      */
                 }
                 stop(&mut t_stream, &t_reader_status, &t_reader_name, &msg_id);
-                finalize(&mut t_stream, &msg_id, last_ka_received_at);
+                finalize(&mut t_stream, &msg_id);
                 save_reads(&mut read_map, &t_control, &t_sqlite, t_reader_name.as_str());
                 if let Ok(mut db) = t_sqlite.lock() {
                     match db.save_reads(&unsaved_reads) {
@@ -982,14 +987,13 @@ fn stop_reading(t_stream: &mut TcpStream, msg_id: u32) -> Result<(), &'static st
 fn finalize(
     t_stream: &mut TcpStream,
     msg_id: &Arc<sync::Mutex<u32>>,
-    last_ka_received_at: u64
 ) {
     let close = requests::close_connection(&next_id(msg_id));
     let buf: &mut [u8; BUFFER_SIZE] = &mut [0;BUFFER_SIZE];
     let mut pending: Vec<u8> = Vec::new();
     match t_stream.write_all(&close) {
         Ok(_) => {
-            match read(t_stream, buf, &mut pending, last_ka_received_at) {
+            match read(t_stream, buf, &mut pending) {
                 Ok(_) => (),
                 Err(e) => {
                     match e.kind() {
@@ -1020,13 +1024,12 @@ fn read(
     tcp_stream: &mut TcpStream,
     buf: &mut [u8;BUFFER_SIZE],
     pending: &mut Vec<u8>,
-    last_ka_received_at: u64
 ) -> Result<ReadData, std::io::Error> {
     let mut output = ReadData {
         tags: Vec::new(),
         antenna_data: false,
         antennas: [0;MAX_ANTENNAS],
-        last_ka_received_at,
+        keepalive_received: false,
         status_messages: Vec::new(),
         events: Vec::new(),
     };
@@ -1084,10 +1087,7 @@ fn handle_message(
     let name = get_message_name(info.kind).unwrap_or("UNKNOWN");
     match info.kind {
         message_types::KEEPALIVE => {
-            let local_received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-            if local_received_at > output.last_ka_received_at {
-                output.last_ka_received_at = local_received_at
-            }
+            output.keepalive_received = true;
             let response = requests::keepalive_ack(&info.id);
             if let Err(e) = tcp_stream.write_all(&response) {
                 if e.kind() != ErrorKind::BrokenPipe {

@@ -1429,17 +1429,7 @@ fn handle_stream(
                         api::API_TYPE_CHRONOKEEP_REMOTE |
                         api::API_TYPE_CHRONOKEEP_REMOTE_SELF => {
                             if let Ok(mut sq) = sqlite.lock() {
-                                let mut t_uri = match kind.as_str() {
-                                        api::API_TYPE_CHRONOKEEP_REMOTE => {
-                                        String::from(api::API_URI_CHRONOKEEP_REMOTE)
-                                    },
-                                    _ => {
-                                        uri
-                                    }
-                                };
-                                if !t_uri.ends_with("/") {
-                                    t_uri = format!("{t_uri}/")
-                                }
+                                let t_uri = api_uri(&kind, &uri);
                                 let enable = enabled.unwrap_or(true);
                                 let heart = heartbeat.unwrap_or(false);
                                 let dev = device_name.unwrap_or("".into());
@@ -2137,16 +2127,27 @@ pub fn write_uploader_status(
 /// Saves a list of APIs sent by a client. Any number of Chronokeep Remote APIs can be saved,
 /// but nothing is saved if one of them is another kind of API. Each URI is saved ending in "/",
 /// since request URLs are built by adding a path straight onto it.
+/// The address to save for an API: Chronokeep Remote's own for that kind, otherwise
+/// the one given, trimmed and ending in "/". Saving the whole list used to keep the
+/// given address even for Chronokeep Remote, so a wrong or blank one broke uploads.
+pub(crate) fn api_uri(kind: &str, uri: &str) -> String {
+    if kind == api::API_TYPE_CHRONOKEEP_REMOTE {
+        return String::from(api::API_URI_CHRONOKEEP_REMOTE);
+    }
+    let mut uri = String::from(uri.trim());
+    if !uri.ends_with('/') {
+        uri.push('/');
+    }
+    uri
+}
+
 pub(crate) fn save_api_list(sq: &mut sqlite::SQLite, list: Vec<Api>) -> Result<(), errors::Errors> {
     if list.iter().any(|a| a.kind() != api::API_TYPE_CHRONOKEEP_REMOTE && a.kind() != api::API_TYPE_CHRONOKEEP_REMOTE_SELF) {
         return Err(errors::Errors::InvalidApiType { message: String::from("one or more invalid api types found") });
     }
     let mut error_saving = false;
     for a in list {
-        let mut uri = String::from(a.uri());
-        if !uri.ends_with('/') {
-            uri.push('/');
-        }
+        let uri = api_uri(a.kind(), a.uri());
         let saved = sq.save_api(&api::Api::new(
             a.id(),
             String::from(a.nickname()),

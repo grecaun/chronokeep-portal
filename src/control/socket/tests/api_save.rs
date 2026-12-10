@@ -97,3 +97,20 @@ fn saves_nothing_if_any_api_is_another_kind() {
     drop(sq);
     _ = fs::remove_file(path);
 }
+
+#[test]
+fn chronokeep_remote_always_gets_its_own_address() {
+    // Before, saving the list kept whatever address came with it, even a blank one.
+    let path = "./test_api_save_remote_address.sqlite";
+    let mut sq = setup_tests(path);
+    save_api_list(&mut sq, vec![
+        remote(0, "a", api::API_TYPE_CHRONOKEEP_REMOTE, ""),
+        remote(0, "b", api::API_TYPE_CHRONOKEEP_REMOTE_SELF, "  http://10.0.0.2:8181  "),
+    ]).unwrap();
+    assert_eq!(saved(&sq), [
+        (String::from("a"), String::from(api::API_URI_CHRONOKEEP_REMOTE)),
+        (String::from("b"), String::from("http://10.0.0.2:8181/")),
+    ]);
+    drop(sq);
+    _ = fs::remove_file(path);
+}
