@@ -390,3 +390,24 @@ fn a_reader_can_connect_again_after_a_disconnect() {
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn box_antenna_numbers() {
+    // Zebra antenna id => the box's number for it.
+    let expected = [(1, 5), (2, 1), (3, 6), (4, 2), (5, 7), (6, 3), (7, 8), (8, 4), (9, 9), (16, 16), (0, 0)];
+    for (zebra, boxed) in expected {
+        assert_eq!(box_antenna_id(zebra), boxed, "zebra antenna {zebra}");
+    }
+}
+
+#[test]
+fn box_numbering_is_the_same_for_reads_and_the_antenna_list() {
+    // The antenna list goes by index, reads by id; both must name the same antenna.
+    for id in 1..=MAX_ANTENNAS as u16 {
+        assert_eq!(box_antenna_index(id as usize - 1) + 1, box_antenna_id(id) as usize);
+    }
+    // And no two antennas share a number.
+    let mut seen: Vec<usize> = (0..MAX_ANTENNAS).map(box_antenna_index).collect();
+    seen.sort();
+    assert_eq!(seen, (0..MAX_ANTENNAS).collect::<Vec<_>>());
+}

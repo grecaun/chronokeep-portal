@@ -71,6 +71,27 @@ struct ReadData {
     events: Vec<parse::ReaderEvents>,
 }
 
+/// Our custom boxes number their antennas differently from the Zebra FX9600 inside
+/// them. With PORTAL_ZEBRA_SHIFT set, the box's numbers are used for both the antenna
+/// list and reads. Takes and returns an index (antenna number minus 1): Zebra 1, 3, 5
+/// and 7 are box 5 to 8, Zebra 2, 4, 6 and 8 are box 1 to 4, and the rest are unchanged.
+pub(crate) fn box_antenna_index(ix: usize) -> usize {
+    match ix {
+        0 | 2 | 4 | 6 => ix / 2 + 4,
+        1 | 3 | 5 | 7 => (ix + 1) / 2 - 1,
+        _ => ix,
+    }
+}
+
+/// box_antenna_index for an LLRP antenna id, which counts from 1. Id 0 (no antenna)
+/// stays 0.
+pub(crate) fn box_antenna_id(id: u16) -> u16 {
+    if id == 0 {
+        return 0;
+    }
+    box_antenna_index(id as usize - 1) as u16 + 1
+}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -182,6 +203,7 @@ pub fn connect(
                 let mut expected_id: Option<u32> = None;
                 let mut awaiting_connection = true;
                 let connected_at = Instant::now();
+                let box_numbering = env::var(ZEBRA_SHIFT).map(|v| !v.is_empty()).unwrap_or(false);
                 // Portal time minus reader time, in microseconds.
                 let mut clock_offset: Option<i128> = None;
                 loop {
@@ -261,6 +283,12 @@ pub fn connect(
                                     ignore = control.beep_ignore;
                                 }
                                 let mut tags = data.tags;
+                                // Reads use the box's antenna numbers, like the antenna list.
+                                if box_numbering {
+                                    for tag in tags.iter_mut() {
+                                        tag.antenna = box_antenna_id(tag.antenna);
+                                    }
+                                }
                                 // Tags arriving before reading has started were held by the reader.
                                 if let Some(offset) = clock_offset {
                                     let connecting = t_reader_status.lock().map(|s| *s != ReaderStatus::Connected).unwrap_or(false);
@@ -293,24 +321,7 @@ pub fn connect(
                                 if let Ok(mut ant) = t_antennas.lock() {
                                     for ix in 0..MAX_ANTENNAS {
                                         if data.antennas[ix] != ANTENNA_STATUS_NONE {
-                                            // The layout for antenna placement on our custom made boxes
-                                            // makes the antenna numbers we see not correspond to the numbers
-                                            // the Zebra FX9600 uses, so we need to shift the index
-                                            let mut ix_shift = ix;
-                                            // So check if the environment variable is set and shift the antenna numberings if so.
-                                            if let Ok(env) = env::var(ZEBRA_SHIFT) {
-                                                if env.len() > 0 {
-                                                    match ix {
-                                                        0 | 2 | 4 | 6 => {
-                                                            ix_shift = (ix / 2) + 4; // 1 => 5, 3 => 6, 5 => 7, 7 => 8
-                                                        },
-                                                        1 | 3 | 5 | 7 => {                  // Our layout for our system me
-                                                            ix_shift = ((ix + 1) / 2) - 1;  // 2 => 1, 4 => 2, 6 => 3, 8 => 4
-                                                        },
-                                                        _ => {}
-                                                    }
-                                                }
-                                            }
+                                            let ix_shift = if box_numbering { box_antenna_index(ix) } else { ix };
                                             ant[ix_shift] = data.antennas[ix];
                                         }
                                     }

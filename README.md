@@ -24,7 +24,7 @@ desktop, its own web page, or an optional screen and buttons on the portal itsel
 * Portal beeps for each chip it reads (if sound is on), but stays quiet for a chip it beeped
   for within the **beep interval** (seconds, default `60`, at most `600`).
 * With `PORTAL_ZEBRA_SHIFT` set, antenna numbers are remapped to match the physical antenna
-  layout of Chronokeep's own portal boxes.
+  layout of Chronokeep's own portal boxes, both in the antenna list and on each read.
 
 ### Saving reads
 Readers hand their reads to a read saver thread, which writes them to the SQLite database so
