@@ -1056,6 +1056,10 @@ fn handle_stream(
                                                     }
                                                 };
                                             } else {
+                                                // Back in the list. Before, starting a reader that was already
+                                                // connecting or reading dropped it from the list, so it kept
+                                                // reading with no way left to stop it.
+                                                u_readers.push(old_reader);
                                                 no_error = write_error(&client, errors::Errors::AlreadyRunning);
                                             }
                                         },
@@ -1616,23 +1620,22 @@ fn handle_stream(
                                 continue;
                             };
                             println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
-                            let outcome = remote_util::upload_reads_to(http_client, &api, &to_upload, &|| true);
+                            // Stops if the API is changed or turned off, or portal is stopping.
+                            let keep_going = || {
+                                keepalive.lock().map(|ka| *ka).unwrap_or(false) && remote_util::still_wanted(&sqlite, api)
+                            };
+                            let outcome = remote_util::upload_reads_to(http_client, &api, &to_upload, &keep_going);
                             let modified_reads = outcome.uploaded;
                             println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), outcome.errors);
                             uploaded = uploaded.max(modified_reads.len());
-                            if outcome.stopped {
+                            if outcome.stopped && !keep_going() {
+                                failures.push(format!("{} (stopped after {} of {} reads)", api.nickname(), modified_reads.len(), to_upload.len()));
+                            } else if outcome.stopped {
                                 failures.push(format!("{} ({} of {} reads sent before it stopped answering)", api.nickname(), modified_reads.len(), to_upload.len()));
                             } else if !outcome.rejected.is_empty() {
                                 failures.push(format!("{} (turned down {} of {} reads)", api.nickname(), outcome.rejected.len(), to_upload.len()));
                             }
-                            if let Ok(mut sq) = sqlite.lock() {
-                                match sq.mark_reads_uploaded_to(api.id(), &modified_reads) {
-                                    Ok(_) => {},
-                                    Err(e) => {
-                                        println!("Error updating uploaded reads: {e}");
-                                    }
-                                }
-                            }
+                            remote_util::record_uploaded(&sqlite, api, &modified_reads);
                         }
                     }
                     // Tell the requester how it went (an error was already sent if there was no API).

@@ -256,6 +256,12 @@ impl Uploader {
         };
         // work loop
         loop {
+            // Reads that arrive from here on count toward the next upload. Before the
+            // checks below, so a stop that comes after them still ends the wait.
+            if let Ok(mut state) = self.waiter.0.lock() {
+                state.new_reads = 0;
+                state.wake = false;
+            }
             // exit our loop if this run was stopped or replaced by a newer one
             if self.generation.load(Ordering::SeqCst) != my_run {
                 break;
@@ -268,11 +274,6 @@ impl Uploader {
             } else {
                 println!("Unable to grab server keep alive mutex. Exiting.");
                 break;
-            }
-            // Reads that arrive from here on count toward the next upload.
-            if let Ok(mut state) = self.waiter.0.lock() {
-                state.new_reads = 0;
-                state.wake = false;
             }
             let mut apis: Vec<api::Api> = Vec::new();
             if let Ok(sq) = self.sqlite.lock() {
@@ -322,19 +323,13 @@ impl Uploader {
                 }
                 let full_pass = to_upload.len() >= MAX_READS_PER_PASS;
                 println!("Uploading {} reads to {} at {}", to_upload.len(), api.nickname(), api.uri());
-                let outcome = remote_util::upload_reads_to(&http_client, api, &to_upload, &keep_going);
+                let still_going = || keep_going() && remote_util::still_wanted(&self.sqlite, api);
+                let outcome = remote_util::upload_reads_to(&http_client, api, &to_upload, &still_going);
                 println!("Uploaded {} reads to {} at {}. Error count: {}", outcome.uploaded.len(), api.nickname(), api.uri(), outcome.errors);
-                let mut recorded = true;
-                if !outcome.uploaded.is_empty() {
-                    if let Ok(mut sq) = self.sqlite.lock() {
-                        if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &outcome.uploaded) {
-                            println!("Error updating uploaded reads: {e}");
-                            recorded = false;
-                        }
-                    } else {
-                        recorded = false;
-                    }
+                if let Ok(mut inf) = self.info.lock() {
+                    inf.add_errors(outcome.errors);
                 }
+                let recorded = outcome.uploaded.is_empty() || remote_util::record_uploaded(&self.sqlite, api, &outcome.uploaded);
                 if !outcome.rejected.is_empty() {
                     println!("{} turned down {} reads. They'll be sent again when portal next starts.", api.nickname(), outcome.rejected.len());
                 }

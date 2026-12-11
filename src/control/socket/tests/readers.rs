@@ -98,3 +98,22 @@ fn a_command_that_runs_but_fails_is_an_error() {
         assert!(command_succeeded(std::process::Command::new("false").status()).is_err());
     }
 }
+
+#[test]
+fn starting_a_busy_reader_keeps_it_in_the_list() {
+    use crate::reader::{Reader, ReaderStatus, READER_KIND_ZEBRA};
+    use std::sync::{Arc, Mutex};
+    for status in [ReaderStatus::ConnectingKeepalive, ReaderStatus::Connected] {
+        let reader = Reader::new_no_repeaters(7, String::from(READER_KIND_ZEBRA), String::from("Finish"), String::from("127.0.0.1"), 5084, 0).unwrap();
+        *reader.status.lock().unwrap() = status.clone();
+        let running = reader.keepalive.clone();
+        let readers = Arc::new(Mutex::new(vec![reader]));
+        let got = super::serve("./test_start_busy_reader.sqlite", true, readers.clone(), "{\"command\":\"reader_start\",\"id\":7}\n");
+        assert!(got.iter().any(|l| l.contains("ALREADY_RUNNING")), "{got:?}");
+        let left = readers.lock().unwrap();
+        assert_eq!(left.len(), 1, "{status:?}: still listed, so it can be stopped");
+        assert_eq!(left[0].id(), 7);
+        assert!(Arc::ptr_eq(&left[0].keepalive, &running), "the same connection");
+        assert!(*running.lock().unwrap(), "left running");
+    }
+}

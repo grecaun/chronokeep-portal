@@ -333,3 +333,48 @@ fn an_api_key_that_cannot_be_sent_is_an_error_not_a_panic() {
     assert!(out.rejected.is_empty());
     assert!(batches.lock().unwrap().is_empty());
 }
+
+/// Uploads every saved read while `change` is made to the API during the first request.
+/// Returns the size of each request, and how many reads are still to be sent to that API.
+fn upload_with_change(path: &str, change: fn(&Api) -> Api) -> (Vec<usize>, usize) {
+    let sqlite = Arc::new(Mutex::new(crate::database::sqlite::tests::setup_tests(path)));
+    let (t_sqlite, changed) = (sqlite.clone(), Arc::new(Mutex::new(false)));
+    let (url, batches) = fake_remote_with(Mode::Ok, Arc::new(move || {
+        let mut changed = changed.lock().unwrap();
+        if !*changed {
+            *changed = true;
+            let mut sq = t_sqlite.lock().unwrap();
+            let api = sq.get_apis().unwrap().remove(0);
+            sq.save_api(&change(&api)).unwrap();
+        }
+    }));
+    let id = {
+        let mut sq = sqlite.lock().unwrap();
+        sq.save_reads(&reads(3 * NUMBER_READS_PER_UPLOAD)).unwrap();
+        let a = api_for(&url);
+        sq.save_api(&Api::new(0, String::from(a.nickname()), String::from(a.kind()), String::from(a.token()), url, true, false, String::new())).unwrap()
+    };
+    assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
+    let left = sqlite.lock().unwrap().get_reads_not_uploaded_to(id, 10_000).unwrap().len();
+    let sent = batches.lock().unwrap().clone();
+    _ = std::fs::remove_file(path);
+    (sent, left)
+}
+
+#[test]
+fn turning_an_api_off_stops_an_upload_under_way() {
+    let (sent, left) = upload_with_change("./test_turned_off_mid_upload.sqlite", |a| {
+        Api::new(a.id(), String::from(a.nickname()), String::from(a.kind()), String::from(a.token()), String::from(a.uri()), false, false, String::new())
+    });
+    assert_eq!(sent, [NUMBER_READS_PER_UPLOAD], "nothing more was sent");
+    assert_eq!(left, 2 * NUMBER_READS_PER_UPLOAD, "what it got before that is recorded");
+}
+
+#[test]
+fn reads_sent_to_an_old_address_are_not_recorded_for_the_new_one() {
+    let (sent, left) = upload_with_change("./test_moved_mid_upload.sqlite", |a| {
+        Api::new(a.id(), String::from(a.nickname()), String::from(a.kind()), String::from("another-key"), String::from(a.uri()), true, false, String::new())
+    });
+    assert_eq!(sent, [NUMBER_READS_PER_UPLOAD], "nothing more was sent with the old key");
+    assert_eq!(left, 3 * NUMBER_READS_PER_UPLOAD, "the new account gets every read");
+}

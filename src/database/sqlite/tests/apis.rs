@@ -207,3 +207,18 @@ fn test_delete_api() {
     drop(sqlite);
     finalize_tests(unique_path);
 }
+
+#[test]
+fn saving_a_removed_api_adds_it_again() {
+    let path = "./test_save_removed_api.sqlite";
+    let mut sq = setup_tests(path);
+    let api = |id| api::Api::new(id, String::from("Race"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("key"), String::from("http://127.0.0.1:9/"), true, false, String::new());
+    let id = sq.save_api(&api(0)).unwrap();
+    sq.delete_api(&id).unwrap();
+    let saved = sq.save_api(&api(id)).unwrap();
+    let all = sq.get_apis().unwrap();
+    assert_eq!(all.len(), 1, "really saved");
+    assert_eq!(all[0].id(), saved, "under the id that was returned");
+    drop(sq);
+    _ = std::fs::remove_file(path);
+}

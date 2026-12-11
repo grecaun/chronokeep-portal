@@ -21,7 +21,9 @@ use crate::remote::uploader::Status;
 #[derive(Clone)]
 pub struct UploadInfo {
     pub status: Status,
+    /// Failed requests in a row, over every API. Back to 0 once they work again.
     pub errors: usize,
+    /// Failed requests since portal started.
     pub total_errors: usize,
 }
 
@@ -45,6 +47,11 @@ impl UploadInfo {
     ) {
         self.status = status;
         self.errors = errors;
-        self.total_errors += errors;
+    }
+
+    /// Adds newly failed requests to the total. Before, the running count was added
+    /// at every status update, so the total climbed far faster than requests failed.
+    pub fn add_errors(&mut self, new_errors: usize) {
+        self.total_errors += new_errors;
     }
 }

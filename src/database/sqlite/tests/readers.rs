@@ -263,3 +263,19 @@ fn test_delete_reader() {
     drop(sqlite);
     finalize_tests(unique_path);
 }
+
+#[test]
+fn saving_a_removed_reader_adds_it_again() {
+    let path = "./test_save_removed_reader.sqlite";
+    let mut sq = setup_tests(path);
+    let reader = |id| reader::Reader::new_no_repeaters(id, String::from(reader::READER_KIND_ZEBRA), String::from("Finish"), String::from("10.0.0.5"), 5084, 0).unwrap();
+    let id = sq.save_reader(&reader(0)).unwrap();
+    sq.delete_reader(&id).unwrap();
+    // An edit opened before it was removed.
+    let saved = sq.save_reader(&reader(id)).unwrap();
+    let all = sq.get_readers().unwrap();
+    assert_eq!(all.len(), 1, "really saved");
+    assert_eq!(all[0].id(), saved, "under the id that was returned");
+    drop(sq);
+    _ = std::fs::remove_file(path);
+}

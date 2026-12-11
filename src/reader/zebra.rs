@@ -266,6 +266,8 @@ pub fn connect(
                                         if *stat == ReaderStatus::Connected {
                                             println!("Reader {t_reader_name} stopped reading on its own. Reconnecting.");
                                             *stat = ReaderStatus::Errored;
+                                            let date_time: DateTime<Local> = SystemTime::now().into();
+                                            notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
                                         }
                                     }
                                 }
@@ -362,6 +364,8 @@ pub fn connect(
                             if keepalive_lost(last_keepalive, Instant::now()) {
                                 println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
                                 reconnect = may_reconnect(&t_reader_status);
+                                let date_time: DateTime<Local> = SystemTime::now().into();
+                                notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
                                 break;
                             }
                         },

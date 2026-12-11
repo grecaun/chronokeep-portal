@@ -1053,7 +1053,7 @@ function diffText(ms) {
   const abs = Math.abs(ms) / 1000;
   let amount;
   if (abs < 60) amount = `${abs.toFixed(1)}s`;
-  else if (abs < 3600) amount = `${Math.floor(abs / 60)}m ${pad(Math.round(abs % 60))}s`;
+  else if (abs < 3600) amount = `${Math.floor(abs / 60)}m ${pad(Math.floor(abs % 60))}s`;
   else if (abs < 86400) amount = `${Math.floor(abs / 3600)}h ${pad(Math.floor((abs % 3600) / 60))}m`;
   else amount = `${Math.floor(abs / 86400)}d ${Math.floor((abs % 86400) / 3600)}h`;
   return { amount, synced: abs < 1, dir: ms < 0 ? "behind" : "ahead" };
@@ -1189,7 +1189,7 @@ function connectEvents() {
     switch (m.command) {
       case "web_bridge":
         state.bridge = m.connected; renderLive();
-        if (m.connected) { loadAll(); loadReads(); measureClock(); }
+        if (m.connected) { loadInfo(); loadAll(); loadReads(); measureClock(); }
         break;
       case "connection_successful": applyAll(m); break;
       case "readers": state.readers = m.readers; renderReaders(); break;
@@ -1288,10 +1288,8 @@ function initTheme() {
   }
 }
 
-async function init() {
-  initTheme();
-  state.localZoneTitle = `Time in this device's time zone: ${browserZone()}`;
-  $("local-head").title = state.localZoneTitle;
+// Asked again each time the portal comes back, so a restart starts the uptime over.
+async function loadInfo() {
   try {
     const info = await (await fetch("/api/info")).json();
     if (info.name) document.title = `${info.name} · Chronokeep Portal`;
@@ -1304,6 +1302,13 @@ async function init() {
     state.started = Date.now() - info.uptime_seconds * 1000;
     renderUptime();
   } catch (_) {}
+}
+
+async function init() {
+  initTheme();
+  state.localZoneTitle = `Time in this device's time zone: ${browserZone()}`;
+  $("local-head").title = state.localZoneTitle;
+  await loadInfo();
   renderReaders();
   renderApis();
   renderAutoUpload();

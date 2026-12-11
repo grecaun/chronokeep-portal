@@ -423,3 +423,29 @@ fn auto_upload_starts_again_after_a_run_panicked() {
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn the_error_total_counts_each_failed_request_once() {
+    let path = "./test_uploader_error_total.sqlite";
+    let (url_a, batches_a) = fake_remote(Mode::Status500);
+    let (url_b, _) = fake_remote(Mode::Ok);
+    let (up, sqlite) = uploader_with(path, |sq| {
+        sq.save_api(&remote(0, "a", &url_a, true)).unwrap();
+        sq.save_api(&remote(0, "b", &url_b, true)).unwrap();
+        sq.save_reads(&test_reads(5)).unwrap();
+    });
+    let run = start(&up);
+    let begin = Instant::now();
+    while batches_a.lock().unwrap().len() < 4 {
+        assert!(begin.elapsed() < Duration::from_secs(10), "never retried");
+        up.wake();
+        thread::sleep(Duration::from_millis(50));
+    }
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    let failed = batches_a.lock().unwrap().len();
+    assert_eq!(up.info.lock().unwrap().total_errors, failed);
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}

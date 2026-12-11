@@ -170,8 +170,43 @@ pub fn upload_reads_to(
     out
 }
 
+/// The saved API with `api`'s id, if it still has the same address and key.
+fn saved_unchanged(sq: &sqlite::SQLite, api: &api::Api) -> Option<api::Api> {
+    sq.get_apis().ok()?.into_iter().find(|a| a.id() == api.id() && a.uri() == api.uri() && a.token() == api.token())
+}
+
+/// Whether reads should still go to `api`: it's saved, turned on, and hasn't been
+/// pointed somewhere else. Checked before each upload request, so nothing more is
+/// sent to an API turned off part way through. Don't call with the database locked.
+pub fn still_wanted(sqlite: &Arc<Mutex<sqlite::SQLite>>, api: &api::Api) -> bool {
+    match sqlite.lock() {
+        Ok(sq) => saved_unchanged(&sq, api).is_some_and(|a| a.enabled()),
+        Err(_) => false,
+    }
+}
+
+/// Records that `api` has `reads`. Does nothing if the API was removed or given
+/// another address or key during the upload: these reads went to the old one, and
+/// recording them would keep them from ever being sent to the new one. Returns
+/// whether they were recorded.
+pub fn record_uploaded(sqlite: &Arc<Mutex<sqlite::SQLite>>, api: &api::Api, reads: &Vec<read::Read>) -> bool {
+    let Ok(mut sq) = sqlite.lock() else { return false };
+    if saved_unchanged(&sq, api).is_none() {
+        println!("{} was changed or removed during the upload.", api.nickname());
+        return false;
+    }
+    match sq.mark_reads_uploaded_to(api.id(), reads) {
+        Ok(_) => true,
+        Err(e) => {
+            println!("Error updating uploaded reads: {e}");
+            false
+        },
+    }
+}
+
 /// Uploads every read, returning the reads the API took and the number of failed
 /// requests.
+#[cfg(test)]
 pub fn upload_all_reads(
     http_client: &reqwest::blocking::Client,
     api: &api::Api,
@@ -219,14 +254,10 @@ pub fn upload_saved_reads(
     let mut errors = 0;
     for api in &apis {
         println!("Uploading {} reads to {} at {}", reads.len(), api.nickname(), api.uri());
-        let (modified_reads, e_count) = upload_all_reads(http_client, api, reads.clone());
-        println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), e_count);
-        errors += e_count;
-        if let Ok(mut sq) = sqlite.lock() {
-            if let Err(e) = sq.mark_reads_uploaded_to(api.id(), &modified_reads) {
-                println!("Error updating uploaded reads: {e}");
-            }
-        }
+        let outcome = upload_reads_to(http_client, api, &reads, &|| still_wanted(sqlite, api));
+        println!("Uploaded {} reads to {} at {}. Error count: {}", outcome.uploaded.len(), api.nickname(), api.uri(), outcome.errors);
+        errors += outcome.errors;
+        record_uploaded(sqlite, api, &outcome.uploaded);
     }
     errors
 }

@@ -598,18 +598,20 @@ impl super::Database for SQLite {
                 "UPDATE readers SET nickname=?1, kind=?2, ip_address=?3, port=?4, auto_connect=?5 WHERE reader_id=?6;",
                 (reader.nickname(), reader.kind(), reader.ip_address(), reader.port(), reader.auto_connect(), reader.id()),
             ) {
+                // Removed (say, by another client) since it was opened for editing. Added
+                // as new: before, this said it was saved when nothing was.
+                Ok(0) => {},
                 Ok(_) => return Ok(reader.id()),
                 Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
             }
+        }
         // otherwise add a new reader
-        } else {
-            match self.conn.execute(
-                "INSERT INTO readers (nickname, kind, ip_address, port, auto_connect) VALUES (?1, ?2, ?3, ?4, ?5);",
-                (reader.nickname(), reader.kind(), reader.ip_address(), reader.port(), reader.auto_connect()),
-            ) {
-                Ok(_) => return Ok(self.conn.last_insert_rowid()),
-                Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
-            }
+        match self.conn.execute(
+            "INSERT INTO readers (nickname, kind, ip_address, port, auto_connect) VALUES (?1, ?2, ?3, ?4, ?5);",
+            (reader.nickname(), reader.kind(), reader.ip_address(), reader.port(), reader.auto_connect()),
+        ) {
+            Ok(_) => return Ok(self.conn.last_insert_rowid()),
+            Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
         }
     }
 
@@ -728,6 +730,8 @@ impl super::Database for SQLite {
                     WHERE api_id=?6",
                 (api.nickname(), api.kind(), api.token(), api.uri(), api.enabled(), api.id(), api.heartbeat(), api.device_name()))
             {
+                // Removed since it was opened for editing, so it's added as new below.
+                Ok(0) => {},
                 Ok(_) => {
                     // Saving can replace another API with the same name, or the same
                     // URI and token, and turning one on or off changes which reads
