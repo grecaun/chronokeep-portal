@@ -164,6 +164,7 @@ pub fn connect(
             }
             reader.keepalive = Arc::new(sync::Mutex::new(true));
             reader.stop_requested = false;
+            reader.live_name = Arc::new(Mutex::new(reader.nickname.clone()));
             // The first request goes out once the reader says it accepted the connection.
             reader.status = Arc::new(sync::Mutex::new(ReaderStatus::ConnectingKeepalive));
             // Antenna states too, so one from the last connection can't show for this one.
@@ -187,7 +188,8 @@ pub fn connect(
             let mut t_stream = tcp_stream;
             let t_mutex = reader.keepalive.clone();
             let msg_id = reader.msg_id.clone();
-            let t_reader_name = reader.nickname.clone();
+            let t_live_name = reader.live_name.clone();
+            let mut t_reader_name = reader.nickname.clone();
             let t_sqlite = sqlite.clone();
             let t_control = control.clone();
             let t_sound = sound.clone();
@@ -223,6 +225,12 @@ pub fn connect(
                     /*
                         Start of reading loop
                      */
+                    // The reader may have been renamed.
+                    if let Ok(name) = t_live_name.lock() {
+                        if *name != t_reader_name {
+                            t_reader_name.clone_from(&name);
+                        }
+                    }
                     if let Ok(keepalive) = t_mutex.lock() {
                         // check if we've been told to quit
                         if *keepalive == false {
@@ -252,6 +260,10 @@ pub fn connect(
                                             awaiting_connection = false;
                                             start_sequence(&t_reader_status, &mut t_stream, &msg_id, &mut expected_id);
                                         }
+                                    } else if code == parse::CONNECTION_ATTEMPT_BY_ANOTHER {
+                                        // Sent to the client already connected, so this connection
+                                        // is fine. Before, portal dropped it.
+                                        println!("Something else tried to connect to reader {t_reader_name}.");
                                     } else {
                                         println!("Reader {t_reader_name} refused the connection: {}.", parse::connection_attempt_name(code));
                                         set_status(&t_reader_status, ReaderStatus::Errored);
@@ -455,11 +467,19 @@ pub fn connect(
                 }
                 stop(&mut t_stream, &t_reader_status, &t_reader_name, &msg_id);
                 finalize(&mut t_stream, &msg_id);
-                save_reads(&mut read_map, &t_control, &t_sqlite, t_reader_name.as_str());
-                if let Ok(mut db) = t_sqlite.lock() {
-                    match db.save_reads(&unsaved_reads) {
-                        Ok(_num) => { },
-                        Err(e) => println!("Error saving reads. {e}"),
+                // The chips still in their read window go to the clients and the uploader like
+                // any others. Before, they were only saved, so the last reads before a stop or
+                // a drop never showed up live and waited for the next timed upload.
+                let last_reads = held_reads(&read_map, &t_control, t_reader_name.as_str());
+                unsaved_reads.extend(last_reads.iter().cloned());
+                save_last_reads(&unsaved_reads, &t_sqlite, &t_read_saver);
+                if last_reads.len() > 0 {
+                    let last_count = last_reads.len();
+                    if let Err(e) = send_new(last_reads, &t_control_sockets, &t_read_repeaters) {
+                        println!("error sending new reads to repeaters: {e}");
+                    }
+                    if let Some(uploader) = &t_uploader {
+                        uploader.notify_reads(last_count);
                     }
                 }
                 if let Err(e) = t_stream.shutdown(Shutdown::Both) {
@@ -480,12 +500,14 @@ pub fn connect(
                         _ = socket::write_reader_list(&sock, &*u_readers);
                     }
                 }
+                // Before reconnecting, which can take minutes: it used to play afterwards, so
+                // "disconnected" was heard once the reader was already back.
+                sound.notify_custom(SoundType::Disconnected);
                 if reconnect == true {
                     if let Some(rec) = t_reconnector {
                         rec.run();
                     }
                 }
-                sound.notify_custom(SoundType::Disconnected);
                 println!("Thread reading from this reader has now closed.");
             });
             Ok(output)
@@ -776,12 +798,12 @@ fn stop(
     }
 }
 
-fn save_reads(
-    map: &mut HashMap<u128, (u128, TagData)>,
+/// The reads for the chips still in their read window, as the reading thread ends.
+fn held_reads(
+    map: &HashMap<u128, (u128, TagData)>,
     control: &Arc<Mutex<control::Control>>,
-    sqlite: &Arc<Mutex<sqlite::SQLite>>,
     r_name: &str
-) {
+) -> Vec<read::Read> {
     let mut reads: Vec<read::Read> = Vec::new();
     for (_, old_tag) in map.values() {
         let mut chip_type = String::from(defaults::DEFAULT_CHIP_TYPE);
@@ -802,17 +824,27 @@ fn save_reads(
             read::READ_UPLOADED_FALSE
         ));
     }
-    if reads.len() > 0 {
-        match sqlite.lock() {
-            Ok(mut db) => {
-                match db.save_reads(&reads) {
-                    Ok(_num) => {},
-                    Err(e) => println!("Error saving reads. {e}"),
-                }
-            },
-            Err(e) => {
-                println!("Error saving reads on thread close. {e}");
-            }
+    reads
+}
+
+/// Saves the reading thread's last reads. If the database can't take them they go to the
+/// read saver, which tries again; before, they were lost.
+fn save_last_reads(
+    reads: &Vec<read::Read>,
+    sqlite: &Arc<Mutex<sqlite::SQLite>>,
+    read_saver: &Arc<processor::ReadSaver>,
+) {
+    if reads.is_empty() {
+        return;
+    }
+    let result = match sqlite.lock() {
+        Ok(mut db) => db.save_reads(reads).map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = result {
+        println!("Error saving reads on thread close. {e}");
+        if let Err(e) = read_saver.save_reads(reads) {
+            println!("Error queueing reads on thread close. {e}");
         }
     }
 }

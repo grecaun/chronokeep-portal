@@ -109,6 +109,10 @@ pub struct Reader {
     /// reconnector waiting to try again leaves it stopped.
     #[serde(skip)]
     stop_requested: bool,
+    /// The name the reading thread gives its reads. Shared with that thread, so a rename
+    /// reaches a reader that's already reading.
+    #[serde(skip)]
+    live_name: Arc<Mutex<String>>,
 }
 
 impl Clone for Reader {
@@ -131,6 +135,7 @@ impl Clone for Reader {
             readers: self.readers.clone(),
             uploader: self.uploader.clone(),
             stop_requested: self.stop_requested,
+            live_name: self.live_name.clone(),
         }
     }
 }
@@ -162,6 +167,7 @@ impl Reader {
             readers: Arc::new(Mutex::new(Vec::new())),
             uploader: None,
             stop_requested: false,
+            live_name: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -214,6 +220,7 @@ impl Reader {
                     readers,
                     uploader: None,
                     stop_requested: false,
+                    live_name: Arc::new(Mutex::new(String::new())),
                 })
             },
             READER_KIND_IMPINJ => return Err(DBError::DataRetrievalError(String::from("not yet implemented"))),
@@ -230,7 +237,12 @@ impl Reader {
         self.id
     }
 
+    /// Renames the reader, along with the reads it takes from now on. Before, a reader
+    /// renamed while reading kept using its old name until it was started again.
     pub fn set_nickname(&mut self, name: String) {
+        if let Ok(mut live) = self.live_name.lock() {
+            live.clone_from(&name);
+        }
         self.nickname = name
     }
 

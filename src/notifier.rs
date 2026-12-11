@@ -370,7 +370,7 @@ fn construct_headers(priority: u8, tag: String) -> HeaderMap {
 fn construct_api_headers(key: &str) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
-    headers.insert(AUTHORIZATION, format!("Bearer {key}").parse().ok()?);
+    headers.insert(AUTHORIZATION, format!("Bearer {}", key.trim()).parse().ok()?);
     Some(headers)
 }
 

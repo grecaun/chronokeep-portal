@@ -117,7 +117,10 @@ fn a_saved_backup_reads_back_the_same() {
     let mut b = backup();
     b.screen_type = Some(String::from(crate::types::TYPE_SCREEN_PCF8574T));
     b.beep_ignore = Some(15);
+    // Over an older backup, and with nothing left behind.
+    std::fs::write(path, "an older backup").unwrap();
     save_backup(&b, Path::new(path));
+    assert!(!Path::new("./test_backup_round_trip.json.new").exists());
     let text = std::fs::read_to_string(path).unwrap();
     _ = std::fs::remove_file(path);
     let back: Backup = serde_json::from_str(&text).unwrap();

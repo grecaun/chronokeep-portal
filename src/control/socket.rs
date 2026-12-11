@@ -650,7 +650,7 @@ pub(crate) fn apply_saved_reader(u_readers: &mut Vec<reader::Reader>, mut saved:
             existing.set_ip_address(String::from(saved.ip_address()));
             existing.set_port(saved.port());
             existing.set_auto_connect(saved.auto_connect());
-            u_readers.push(existing);
+            u_readers.insert(ix, existing);
         },
         None => {
             saved.set_id(saved_id);
@@ -1048,10 +1048,10 @@ fn handle_stream(
                                                                 });
                                                             }
                                                         }
-                                                        u_readers.push(reader);
+                                                        u_readers.insert(ix, reader);
                                                     },
                                                     Err(e) => {
-                                                        u_readers.push(old_reader);
+                                                        u_readers.insert(ix, old_reader);
                                                         no_error = write_error(&client, errors::Errors::InvalidReaderType { message: e.to_string() });
                                                     }
                                                 };
@@ -1059,7 +1059,7 @@ fn handle_stream(
                                                 // Back in the list. Before, starting a reader that was already
                                                 // connecting or reading dropped it from the list, so it kept
                                                 // reading with no way left to stop it.
-                                                u_readers.push(old_reader);
+                                                u_readers.insert(ix, old_reader);
                                                 no_error = write_error(&client, errors::Errors::AlreadyRunning);
                                             }
                                         },
@@ -1110,7 +1110,7 @@ fn handle_stream(
                                                     });
                                                 }
                                             }
-                                            u_readers.push(reader);
+                                            u_readers.insert(ix, reader);
                                         },
                                         None => {
                                             no_error = write_error(&client, errors::Errors::NotFound);
@@ -1122,7 +1122,8 @@ fn handle_stream(
                                         no_error = write_reader_list(&client, &*u_readers) && no_error;
                                     }
                                     for (_, sock) in clients {
-                                        no_error = write_reader_list(&sock, &*u_readers) && no_error;
+                                        // Errors on other clients' sockets shouldn't close this one.
+                                        _ = write_reader_list(&sock, &*u_readers);
                                     }
                                 }
                             }
@@ -1190,7 +1191,7 @@ fn handle_stream(
                                                 }
                                             }
                                         }
-                                        u_readers.push(reader);
+                                        u_readers.insert(ix, reader);
                                     }
                                     if num_readers == connected_readers {
                                         sound.notify_custom(SoundType::Connected);
@@ -1201,7 +1202,8 @@ fn handle_stream(
                                         no_error = write_reader_list(&client, &*u_readers) && no_error;
                                     }
                                     for (_, sock) in clients {
-                                        no_error = write_reader_list(&sock, &*u_readers) && no_error;
+                                        // Errors on other clients' sockets shouldn't close this one.
+                                        _ = write_reader_list(&sock, &*u_readers);
                                     }
                                 }
                             },
@@ -1247,7 +1249,7 @@ fn handle_stream(
                                                 });
                                             }
                                         }
-                                        u_readers.push(reader);
+                                        u_readers.insert(ix, reader);
                                     }
                                     thread::sleep(Duration::from_millis(CONNECTION_CHANGE_PAUSE));
                                     let clients = crate::control::client::connected(&control_sockets);
@@ -1255,7 +1257,8 @@ fn handle_stream(
                                         no_error = write_reader_list(&client, &*u_readers) && no_error;
                                     }
                                     for (_, sock) in clients {
-                                        no_error = write_reader_list(&sock, &*u_readers) && no_error;
+                                        // Errors on other clients' sockets shouldn't close this one.
+                                        _ = write_reader_list(&sock, &*u_readers);
                                     }
                                 }
                             },
@@ -2145,9 +2148,6 @@ pub fn write_uploader_status(
     })
 }
 
-/// Saves a list of APIs sent by a client. Any number of Chronokeep Remote APIs can be saved,
-/// but nothing is saved if one of them is another kind of API. Each URI is saved ending in "/",
-/// since request URLs are built by adding a path straight onto it.
 /// The address to save for an API: Chronokeep Remote's own for that kind, otherwise
 /// the one given, trimmed and ending in "/". Saving the whole list used to keep the
 /// given address even for Chronokeep Remote, so a wrong or blank one broke uploads.
@@ -2162,6 +2162,9 @@ pub(crate) fn api_uri(kind: &str, uri: &str) -> String {
     uri
 }
 
+/// Saves a list of APIs sent by a client. Any number of Chronokeep Remote APIs can be saved,
+/// but nothing is saved if one of them is another kind of API. Each URI is saved ending in "/",
+/// since request URLs are built by adding a path straight onto it.
 pub(crate) fn save_api_list(sq: &mut sqlite::SQLite, list: Vec<Api>) -> Result<(), errors::Errors> {
     if list.iter().any(|a| a.kind() != api::API_TYPE_CHRONOKEEP_REMOTE && a.kind() != api::API_TYPE_CHRONOKEEP_REMOTE_SELF) {
         return Err(errors::Errors::InvalidApiType { message: String::from("one or more invalid api types found") });

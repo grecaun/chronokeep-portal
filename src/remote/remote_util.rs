@@ -41,10 +41,11 @@ pub fn http_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Clie
 /// Why a request to upload reads failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UploadFailure {
-    /// The API couldn't be reached, timed out, had a server error, or the request
-    /// couldn't be made. Worth trying again later, but not straight away.
+    /// The API couldn't be reached, timed out, had a server error, didn't accept the
+    /// key or address, or the request couldn't be made. Nothing is wrong with the reads,
+    /// so they're worth trying again later, but not straight away.
     Unavailable(String),
-    /// The API answered but didn't take the reads: a 4xx answer, or it saved a
+    /// The API answered but didn't take the reads: another 4xx answer, or it saved a
     /// different number of reads than were sent.
     Rejected(String),
 }
@@ -68,7 +69,7 @@ pub fn post_reads(
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     // A key with characters a header can't hold (say, a pasted newline) can't be sent.
-    let auth = HeaderValue::from_str(&format!("Bearer {}", api.token()))
+    let auth = HeaderValue::from_str(&format!("Bearer {}", api.token().trim()))
         .map_err(|_| UploadFailure::Unavailable(String::from("the API key has characters that can't be sent")))?;
     headers.insert(AUTHORIZATION, auth);
     let response = http_client.post(format!("{}reads/add", api.uri()))
@@ -85,7 +86,12 @@ pub fn post_reads(
             .map_err(|e| UploadFailure::Unavailable(format!("error trying to parse response from api: {e}")))?;
         return Ok(body.count)
     }
-    if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS {
+    // A key the API doesn't accept, or a wrong address, says nothing about the reads. Before,
+    // these counted as the API turning down every read, so after its key was accepted again
+    // the reads it had missed weren't sent until portal restarted.
+    let refuses_everything = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN
+        | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS);
+    if status.is_server_error() || refuses_everything {
         return Err(UploadFailure::Unavailable(format!("invalid status code: {status}")))
     }
     Err(UploadFailure::Rejected(format!("invalid status code: {status}")))

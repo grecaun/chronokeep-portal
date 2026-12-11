@@ -47,6 +47,12 @@ pub(crate) fn discovery_reply(name: &str, server_id: &str, port: u16) -> String 
     format!("[{}|{}|{}]", name.replace('|', "/"), server_id, port)
 }
 
+/// Whether joining failed because that interface has already joined. Windows calls that an
+/// invalid argument.
+fn already_joined(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::AddrInUse || (cfg!(windows) && e.kind() == ErrorKind::InvalidInput)
+}
+
 /// This computer's IPv4 addresses.
 fn interface_addresses() -> Vec<Ipv4Addr> {
     match if_addrs::get_if_addrs() {
@@ -138,14 +144,21 @@ impl ZeroConf {
     /// and every INTERFACE_CHECK_INTERVAL: portal usually starts before the network is
     /// up, and before, an interface that came up later was never joined, so portal
     /// couldn't be found until it restarted. One interface failing no longer turns
-    /// discovery off on the others either.
+    /// discovery off on the others either. An address that has gone is forgotten, so an
+    /// interface unplugged and plugged back in joins again.
     fn join_new_interfaces(&self) {
         let Ok(multicast) = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR) else { return };
         let Ok(mut joined) = self.joined.lock() else { return };
-        for ip in new_interfaces(&joined, &interface_addresses()) {
+        let current = interface_addresses();
+        joined.retain(|ip| current.contains(ip));
+        for ip in new_interfaces(&joined, &current) {
             match self.socket.join_multicast_v4(&multicast, &ip) {
                 Ok(_) => {
                     println!("Successfully joined multicast group on ip {ip}.");
+                    joined.insert(ip);
+                },
+                // Its interface already joined, under another address.
+                Err(e) if already_joined(&e) => {
                     joined.insert(ip);
                 },
                 Err(e) => println!("Unable to join multicast group on ip {ip}. {e}"),
@@ -239,6 +252,16 @@ mod tests {
     fn a_bar_in_the_portal_name_doesnt_break_the_discovery_reply() {
         assert_eq!(discovery_reply("Finish", "AbC123xyZ0", 4488), "[Finish|AbC123xyZ0|4488]");
         assert_eq!(discovery_reply("Finish | Main", "AbC123xyZ0", 4488), "[Finish / Main|AbC123xyZ0|4488]");
+    }
+
+    #[test]
+    fn joining_twice_on_one_interface_counts_as_joined() {
+        // What an interface that changed its address gets.
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let group = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR).unwrap();
+        socket.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).unwrap();
+        let again = socket.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).unwrap_err();
+        assert!(already_joined(&again), "{again:?}");
     }
 
     #[test]

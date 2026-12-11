@@ -199,7 +199,8 @@ fn notifications_queued_while_stopping_are_still_sent() {
 #[test]
 fn an_api_key_that_cannot_be_sent_is_skipped_not_a_panic() {
     assert!(construct_api_headers("key\nwith newline").is_none());
-    let headers = construct_api_headers("good-key").unwrap();
+    // Spaces or a newline around it are dropped, as for heartbeats and reads.
+    let headers = construct_api_headers(" good-key\n").unwrap();
     assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer good-key");
 }
 

@@ -198,13 +198,16 @@ pub struct ReaderEvents {
 }
 
 /// Describes a ConnectionAttemptEvent status.
+/// Sent to a connected client when something else tries to connect to the reader.
+pub const CONNECTION_ATTEMPT_BY_ANOTHER: u16 = 4;
+
 pub fn connection_attempt_name(status: u16) -> &'static str {
     match status {
         0 => "success",
         1 => "a reader initiated connection already exists",
         2 => "a client initiated connection already exists",
         3 => "failed for another reason",
-        4 => "another connection attempted",
+        CONNECTION_ATTEMPT_BY_ANOTHER => "another connection attempted",
         _ => "unknown status",
     }
 }

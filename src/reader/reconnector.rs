@@ -162,7 +162,9 @@ impl Reconnector {
             );
             let status = old_reader.status.clone();
             self.own_status = Some(status.clone());
-            readers.push(old_reader);
+            // Back where it was: before, it went to the end, so the order on the screen and
+            // in the app changed with every reconnect.
+            readers.insert(ix, old_reader);
             match result {
                 Ok(j) => {
                     if let Ok(mut join) = self.joiners.lock() {

@@ -485,6 +485,8 @@ fn a_reader_is_busy_while_connecting_or_reading() {
 struct Bench {
     port: u16,
     path: &'static str,
+    /// The pretend reader's end of each connection.
+    streams: Arc<Mutex<Vec<TcpStream>>>,
     sqlite: Arc<Mutex<crate::database::sqlite::SQLite>>,
     control: Arc<Mutex<control::Control>>,
     saver: Arc<processor::ReadSaver>,
@@ -496,11 +498,12 @@ impl Bench {
     fn new(path: &'static str) -> Bench {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let held = streams.clone();
         thread::spawn(move || {
-            let mut held = Vec::new();
             for stream in listener.incoming() {
                 match stream {
-                    Ok(s) => held.push(s),
+                    Ok(s) => held.lock().unwrap().push(s),
                     Err(_) => break,
                 }
             }
@@ -510,11 +513,23 @@ impl Bench {
         let sqlite = Arc::new(Mutex::new(sq));
         let saver = Arc::new(processor::ReadSaver::new(sqlite.clone()));
         let notifier = notifier::Notifier::new(Arc::new(Mutex::new(true)), control.clone());
-        Bench { port, path, sqlite, control, saver, sound: Arc::new(SoundNotifier::new()), notifier }
+        Bench { port, path, streams, sqlite, control, saver, sound: Arc::new(SoundNotifier::new()), notifier }
     }
 
     fn reader(&self) -> super::super::Reader {
         super::super::Reader::new_no_repeaters(1, String::from(super::super::READER_KIND_ZEBRA), String::from("Finish"), String::from("127.0.0.1"), self.port, 0).unwrap()
+    }
+
+    /// The pretend reader's end of the connection just made.
+    fn reader_end(&self) -> TcpStream {
+        let begin = Instant::now();
+        loop {
+            if let Some(s) = self.streams.lock().unwrap().last() {
+                return s.try_clone().unwrap();
+            }
+            assert!(begin.elapsed() < Duration::from_secs(5), "portal connected");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn connect(&self, reader: &mut super::super::Reader) -> thread::JoinHandle<()> {
@@ -808,4 +823,87 @@ fn other_messages_are_not_keepalives() {
     send(&mut reader, &message(message_types::RO_ACCESS_REPORT, 1, &[]));
     let data = read_once(&mut portal, &mut pending).unwrap();
     assert!(!data.keepalive_received);
+}
+
+// ------------------------------------------------------- a reader that talks
+
+/// Waits up to 5 seconds for `done`.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let begin = Instant::now();
+    while !done() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn connection_event(code: u16) -> Vec<u8> {
+    let attempt = tlv(pt::CONNECTION_ATTEMPT_EVENT, &code.to_be_bytes());
+    message(message_types::READER_EVENT_NOTIFICATION, 0, &tlv(pt::READER_EVENT_NOTIFICATION_DATA, &attempt))
+}
+
+#[test]
+fn the_last_chips_are_sent_to_clients_when_a_reader_stops() {
+    use std::io::{BufRead, BufReader};
+    // Before, chips still in their read window were saved but never sent to clients.
+    let bench = Bench::new("./test_zebra_last_reads.sqlite");
+    bench.control.lock().unwrap().read_window = 255;
+    let (app, portal_end) = pair();
+    let client = crate::control::client::Client::new(&portal_end).unwrap();
+    let mut reader = bench.reader();
+    let sockets: crate::control::client::ControlSockets = Arc::new(Mutex::new(Default::default()));
+    sockets.lock().unwrap()[0] = Some(client);
+    let mut repeaters = [false; MAX_CONNECTED];
+    repeaters[0] = true;
+    reader.set_control_sockets(sockets);
+    reader.set_read_repeaters(Arc::new(Mutex::new(repeaters)));
+    let handle = bench.connect(&mut reader);
+    send(&mut bench.reader_end(), &message(message_types::RO_ACCESS_REPORT, 1, &tag_report(7, now_us() as u64)));
+    thread::sleep(Duration::from_millis(500));
+    assert!(bench.sqlite.lock().unwrap().get_all_reads().unwrap().is_empty(), "still in its window");
+    // Renamed while connected: its reads use the new name.
+    reader.set_nickname(String::from("Finish Line"));
+    thread::sleep(Duration::from_millis(500));
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+    let saved = bench.sqlite.lock().unwrap().get_all_reads().unwrap();
+    assert_eq!(saved.len(), 1, "saved once");
+    assert_eq!(saved[0].reader(), "Finish Line");
+    app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let line = BufReader::new(app).lines().map_while(|l| l.ok()).find(|l| l.contains("\"reads\"")).expect("the client got the read");
+    assert!(line.contains("Finish Line"), "{line}");
+}
+
+#[test]
+fn another_client_trying_to_connect_does_not_end_the_connection() {
+    let bench = Bench::new("./test_zebra_second_client.sqlite");
+    let mut reader = bench.reader();
+    let handle = bench.connect(&mut reader);
+    let mut end = bench.reader_end();
+    send(&mut end, &connection_event(0));
+    wait_until("the connect steps started", || *reader.status.lock().unwrap() != ReaderStatus::Disconnected);
+    send(&mut end, &connection_event(4));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!handle.is_finished(), "still connected");
+    assert_eq!(reader.is_busy(), Some(true));
+    // A refusal does end it.
+    send(&mut end, &connection_event(3));
+    assert!(finishes(&handle));
+}
+
+#[test]
+fn last_reads_the_database_will_not_take_go_to_the_read_saver() {
+    let path = "./test_zebra_last_reads_failed.sqlite";
+    let (_control, saver, sqlite) = tag_setup(path);
+    let read = read::Read::new(0, String::from("7"), 1_700_000_000, 0, 1_700_000_000, 0, 1, String::from("Finish"), String::from("-50"), read::READ_UPLOADED_FALSE);
+    // A thread that panics holding the database leaves it unusable until it's cleared.
+    let t_sqlite = sqlite.clone();
+    _ = thread::spawn(move || { let _held = t_sqlite.lock().unwrap(); panic!("expected in this test"); }).join();
+    save_last_reads(&vec![read], &sqlite, &saver);
+    sqlite.clear_poison();
+    assert!(sqlite.lock().unwrap().get_all_reads().unwrap().is_empty());
+    saver.stop();
+    saver.start();
+    assert_eq!(sqlite.lock().unwrap().get_all_reads().unwrap().len(), 1, "kept and saved later");
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
 }

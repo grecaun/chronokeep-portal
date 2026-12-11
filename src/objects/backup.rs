@@ -179,18 +179,20 @@ pub fn restore_settings(sqlite: &mut crate::database::sqlite::SQLite, backup: &B
 #[cfg(test)]
 mod tests;
 
+/// Saves the backup to `path`. Written to a temporary file that then takes its place: before,
+/// the last backup was emptied first, so losing power while saving left nothing to restore.
 pub fn save_backup(backup: &Backup, path: &Path) {
-    let file = match File::create(&path) {
-        Ok(file) => file,
-        Err(e) => {
-            println!("error creating new file {e}");
-            return
-        }
-    };
-    match serde_json::to_writer_pretty(&file, backup) {
-        Ok(_) => (),
-        Err(e) => {
-            println!("error writing backup {e}")
-        }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = PathBuf::from(temporary);
+    if let Err(e) = write_backup(backup, &temporary).and_then(|_| std::fs::rename(&temporary, path)) {
+        println!("error writing backup {e}");
+        _ = std::fs::remove_file(&temporary);
     }
+}
+
+fn write_backup(backup: &Backup, path: &Path) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    serde_json::to_writer_pretty(&file, backup)?;
+    file.sync_all()
 }

@@ -555,7 +555,7 @@ impl CharacterDisplay {
                                                                         }
                                                                     }
                                                                 }
-                                                                u_readers.push(reader);
+                                                                u_readers.insert(ix, reader);
                                                             }
                                                         }
                                                     }
@@ -618,7 +618,7 @@ impl CharacterDisplay {
                                                             if let Err(e) = reader.disconnect() {
                                                                 println!("Error disconnecting reader: {e}");
                                                             }
-                                                            u_readers.push(reader);
+                                                            u_readers.insert(ix, reader);
                                                         }
                                                     }
                                                 },
@@ -899,7 +899,7 @@ impl CharacterDisplay {
                                                                     }
                                                                     thread::sleep(Duration::from_millis(CONNECTION_CHANGE_PAUSE));
                                                                 }
-                                                                u_readers.push(reader);
+                                                                u_readers.insert(ix, reader);
                                                             }
                                                             if connected_readers == num_readers {
                                                                 self.sound.notify_custom(SoundType::Connected);

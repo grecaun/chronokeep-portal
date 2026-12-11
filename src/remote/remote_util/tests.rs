@@ -37,6 +37,8 @@ pub(crate) enum Mode {
     ShortCount,
     /// Answer with a server error.
     Status500,
+    /// Answer every request with this status.
+    Status(u16),
     /// Fail only the Nth request (1-based); accept the rest.
     FailRequest(usize),
     /// Answer 400 to any request holding a read of this chip; accept the rest.
@@ -96,6 +98,7 @@ fn fake_remote_with(mode: Mode, on_request: Arc<dyn Fn() + Send + Sync>) -> (Str
                         Mode::Ok => (200, n),
                         Mode::ShortCount => (200, n.saturating_sub(1)),
                         Mode::Status500 => (500, 0),
+                        Mode::Status(s) => (s, 0),
                         Mode::FailRequest(k) if k == request_no => (500, 0),
                         Mode::FailRequest(_) => (200, n),
                         Mode::RejectChip(chip) if v["reads"].as_array().map(|a| a.iter().any(|r| r["identifier"] == chip)).unwrap_or(false) => (400, 0),
@@ -298,6 +301,19 @@ fn a_read_the_api_turns_down_does_not_hold_back_the_rest() {
     assert_eq!(b[0], n);
     assert!(b[1..=n].iter().all(|&x| x == 1));
     assert_eq!(b[n + 1], 20);
+}
+
+#[test]
+fn an_api_that_refuses_the_key_or_address_has_not_turned_down_the_reads() {
+    for status in [401, 403, 404] {
+        let (url, batches) = fake_remote(Mode::Status(status));
+        let out = upload_reads_to(&client(), &api_for(&url), &reads(5), &|| true);
+        assert!(out.stopped, "{status}: tried again later");
+        assert!(out.rejected.is_empty(), "{status}: the reads are still to be sent");
+        assert_eq!(*batches.lock().unwrap(), [5], "{status}: not sent again one at a time");
+    }
+    let (url, _) = fake_remote(Mode::Status(400));
+    assert_eq!(upload_reads_to(&client(), &api_for(&url), &reads(5), &|| true).rejected.len(), 5);
 }
 
 #[test]

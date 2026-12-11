@@ -117,3 +117,34 @@ fn starting_a_busy_reader_keeps_it_in_the_list() {
         assert!(*running.lock().unwrap(), "left running");
     }
 }
+
+/// The ids in the list, in order.
+fn order(readers: &Vec<Reader>) -> Vec<i64> {
+    readers.iter().map(|r| r.id()).collect()
+}
+
+#[test]
+fn saving_a_reader_keeps_its_place_in_the_list() {
+    let mut readers = vec![zebra(1, "A", "10.0.0.1"), zebra(2, "B", "10.0.0.2"), zebra(3, "C", "10.0.0.3")];
+    apply_saved_reader(&mut readers, zebra(1, "A", "10.0.0.9"), 1);
+    assert_eq!(order(&readers), [1, 2, 3]);
+    // B's name goes to C, which drops B.
+    apply_saved_reader(&mut readers, zebra(3, "B", "10.0.0.3"), 3);
+    assert_eq!(order(&readers), [1, 3]);
+}
+
+#[test]
+fn starting_and_stopping_keep_the_order_of_the_list() {
+    use std::sync::{Arc, Mutex};
+    // Nothing listens on these ports, so connecting fails straight away.
+    let list: Vec<Reader> = (1..=3).map(|id| Reader::new_no_repeaters(id, String::from(reader::READER_KIND_ZEBRA), format!("R{id}"), String::from("127.0.0.1"), 1, 0).unwrap()).collect();
+    let readers = Arc::new(Mutex::new(list));
+    for command in ["reader_start_all", "reader_stop_all"] {
+        super::serve("./test_reader_order.sqlite", true, readers.clone(), &format!("{{\"command\":\"{command}\"}}\n"));
+        assert_eq!(order(&readers.lock().unwrap()), [1, 2, 3], "{command}");
+    }
+    for command in ["reader_start", "reader_stop"] {
+        super::serve("./test_reader_order.sqlite", true, readers.clone(), &format!("{{\"command\":\"{command}\",\"id\":1}}\n"));
+        assert_eq!(order(&readers.lock().unwrap()), [1, 2, 3], "{command}");
+    }
+}
