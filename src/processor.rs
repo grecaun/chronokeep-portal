@@ -16,9 +16,12 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::sync::{Arc, Mutex, Condvar};
+use std::{sync::{Arc, Mutex, Condvar}, time::Duration};
 
 use crate::{database::{sqlite, Database}, objects::read};
+
+/// How long after a failed save it's tried again, if no new reads come in first.
+const RETRY_WAIT: Duration = Duration::from_secs(5);
 
 /// What the saver thread is waiting for.
 #[derive(Default)]
@@ -138,11 +141,15 @@ impl ReadSaver {
         }
         println!("Starting read saver.");
         let (lock, cvar) = &*self.wake;
+        let mut saved = true;
         loop {
-            // Sleep until reads are queued or we're told to stop (no polling).
+            // Sleep until reads are queued or we're told to stop (no polling). With reads left
+            // from a failed save, also wake to try them again: before, they waited for the
+            // next read, so the last ones of a race could sit unsaved until portal stopped.
+            let wait = if saved { Duration::MAX } else { RETRY_WAIT };
             let stopping = match lock.lock() {
-                Ok(guard) => match cvar.wait_while(guard, |w| !w.pending && !w.stopping) {
-                    Ok(mut wake) => {
+                Ok(guard) => match cvar.wait_timeout_while(guard, wait, |w| !w.pending && !w.stopping) {
+                    Ok((mut wake, _)) => {
                         wake.pending = false;
                         wake.stopping
                     },
@@ -156,7 +163,7 @@ impl ReadSaver {
                     true
                 }
             };
-            self.flush();
+            saved = self.flush();
             if stopping {
                 println!("Read saver told to stop.");
                 break;

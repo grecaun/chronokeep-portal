@@ -394,3 +394,10 @@ fn reads_sent_to_an_old_address_are_not_recorded_for_the_new_one() {
     assert_eq!(sent, [NUMBER_READS_PER_UPLOAD], "nothing more was sent with the old key");
     assert_eq!(left, 3 * NUMBER_READS_PER_UPLOAD, "the new account gets every read");
 }
+
+#[test]
+fn an_upload_that_stops_says_why() {
+    let (url, _) = fake_remote(Mode::Status(401));
+    let out = upload_reads_to(&client(), &api_for(&url), &reads(2), &|| true);
+    assert!(out.unavailable.unwrap().contains("401"));
+}

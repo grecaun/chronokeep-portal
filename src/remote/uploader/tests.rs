@@ -461,3 +461,27 @@ fn stopping_when_nothing_is_running_is_already_stopped() {
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_stop_cancels_a_start_waiting_for_the_last_run() {
+    let path = "./test_uploader_cancel_waiting.sqlite";
+    let (up, sqlite) = uploader(path);
+    assert!(!up.cancel(), "nothing to stop");
+    // The last run is still finishing a request.
+    let held = up.run_lock.lock().unwrap();
+    *up.status.lock().unwrap() = Status::Stopping;
+    let before = up.generation.load(Ordering::SeqCst);
+    let waiting = start(&up);
+    let begin = Instant::now();
+    while up.generation.load(Ordering::SeqCst) == before {
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(up.cancel(), "the start was stopped");
+    drop(held);
+    waiting.recv_timeout(Duration::from_secs(5)).expect("the start never ran");
+    assert_eq!(up.status(), Status::Stopped);
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}

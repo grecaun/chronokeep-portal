@@ -109,3 +109,26 @@ fn shutdown_sound_claimed_once() {
     assert!(!crate::sound_board::claim_shutdown_sound());
     assert!(!crate::sound_board::claim_shutdown_sound());
 }
+
+#[test]
+fn a_failed_save_is_tried_again_without_new_reads() {
+    let path = "./test_processor_retry.sqlite";
+    let (saver, sqlite) = saver(path);
+    // A thread that panics holding the database leaves it unusable until it's cleared.
+    let t_sqlite = sqlite.clone();
+    _ = thread::spawn(move || { let _held = t_sqlite.lock().unwrap(); panic!("expected in this test"); }).join();
+    let done = run(&saver);
+    saver.save_reads(&reads(0, 3)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    sqlite.clear_poison();
+    let begin = std::time::Instant::now();
+    while saved(&sqlite) < 3 {
+        assert!(begin.elapsed() < RETRY_WAIT + Duration::from_secs(5), "never tried again");
+        thread::sleep(Duration::from_millis(50));
+    }
+    saver.stop();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(saver);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}

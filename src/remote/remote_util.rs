@@ -110,6 +110,8 @@ pub struct UploadOutcome {
     /// Stopped before every read was dealt with: the API was unavailable, or
     /// `keep_going` said to stop.
     pub stopped: bool,
+    /// Why the API was unavailable, if it was.
+    pub unavailable: Option<String>,
 }
 
 fn mark_uploaded(read: &read::Read) -> read::Read {
@@ -144,7 +146,8 @@ pub fn upload_reads_to(
         };
         println!("Error uploading reads to {}: {failure}", api.nickname());
         out.errors += 1;
-        if let UploadFailure::Unavailable(_) = failure {
+        if let UploadFailure::Unavailable(reason) = failure {
+            out.unavailable = Some(reason);
             out.stopped = true;
             return out;
         }
@@ -164,8 +167,9 @@ pub fn upload_reads_to(
                     println!("{} turned down the read of {} at {}.{:03}.", api.nickname(), one.chip(), one.seconds(), one.milliseconds());
                     out.rejected.push(one.clone());
                 },
-                Err(e) => {
-                    println!("Error uploading reads to {}: {e}", api.nickname());
+                Err(UploadFailure::Unavailable(reason)) => {
+                    println!("Error uploading reads to {}: unavailable: {reason}", api.nickname());
+                    out.unavailable = Some(reason);
                     out.errors += 1;
                     out.stopped = true;
                     return out;

@@ -191,6 +191,15 @@ impl Uploader {
         self.wake();
     }
 
+    /// Stops uploading, along with a start still waiting for the last run to finish. Returns
+    /// false if there was nothing to stop. Before, a stop asked for during that wait was
+    /// turned down as "not running", and uploading then started anyway.
+    pub fn cancel(&self) -> bool {
+        let going = matches!(self.status(), Status::Running | Status::Stopping);
+        self.stop();
+        going
+    }
+
     /// Wakes the upload loop now instead of at the end of the upload interval.
     pub fn wake(&self) {
         let (lock, cvar) = &*self.waiter;

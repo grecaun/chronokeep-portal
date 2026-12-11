@@ -90,6 +90,13 @@ impl Reconnector {
     /// it's reading. The readers list is locked only while connecting, never while
     /// waiting, so everything else that uses it keeps working.
     pub fn run(mut self) {
+        // Carrying on from an attempt that connected but then failed. Before, only an attempt
+        // that couldn't connect at all was followed by a pause, so a reader that answered
+        // but refused (one still holding the old connection, say) used up every attempt in
+        // a few seconds and was given up on.
+        if self.count > 1 {
+            thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
+        }
         loop {
             if self.count > RECONNECT_ATTEMPTS {
                 println!("Giving up reconnecting to reader after {RECONNECT_ATTEMPTS} attempts.");

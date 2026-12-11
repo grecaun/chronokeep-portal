@@ -802,7 +802,9 @@ fn handle_stream(
             last_received_at = Instant::now();
             push_received(&mut pending_bytes, &mut buffer, &data[0..size]);
         }
+        let mut handled = false;
         while let Some(single_line) = take_message(&mut buffer) {
+            handled = true;
             let cmd: requests::Request = match parse_request(&single_line) {
                 Ok(data) => {
                     match data {
@@ -1634,7 +1636,7 @@ fn handle_stream(
                             if outcome.stopped && !keep_going() {
                                 failures.push(format!("{} (stopped after {} of {} reads)", api.nickname(), modified_reads.len(), to_upload.len()));
                             } else if outcome.stopped {
-                                failures.push(format!("{} ({} of {} reads sent before it stopped answering)", api.nickname(), modified_reads.len(), to_upload.len()));
+                                failures.push(format!("{} ({} of {} reads sent: {})", api.nickname(), modified_reads.len(), to_upload.len(), outcome.unavailable.as_deref().unwrap_or("it stopped answering")));
                             } else if !outcome.rejected.is_empty() {
                                 failures.push(format!("{} (turned down {} of {} reads)", api.nickname(), outcome.rejected.len(), to_upload.len()));
                             }
@@ -1687,9 +1689,7 @@ fn handle_stream(
                             };
                         }
                         AutoUploadQuery::Stop => {
-                            if uploader.running() {
-                                uploader.stop();
-                            } else {
+                            if !uploader.cancel() {
                                 no_error = write_error(&client, errors::Errors::NotRunning);
                             }
                             // control before sqlite, the order used everywhere else, so this
@@ -1856,6 +1856,12 @@ fn handle_stream(
         }
         if client_disconnected {
             break;
+        }
+        // The client was waiting on portal while its request ran, so that time doesn't count
+        // as it being quiet. Before, a request that took over a minute (a long manual
+        // upload) ended with portal disconnecting the client that asked for it.
+        if handled {
+            last_received_at = Instant::now();
         }
         match client_keepalive(last_received_at, Instant::now()) {
             ClientKeepalive::Gone => break,

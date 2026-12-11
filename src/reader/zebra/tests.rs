@@ -907,3 +907,28 @@ fn last_reads_the_database_will_not_take_go_to_the_read_saver() {
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_reader_that_refuses_is_not_tried_again_straight_away() {
+    let bench = Bench::new("./test_zebra_refused.sqlite");
+    let streams = bench.streams.clone();
+    // Refuses every connection: it still has another client.
+    thread::spawn(move || {
+        let mut refused = 0;
+        for _ in 0..400 {
+            let next = streams.lock().unwrap().get(refused).map(|s| s.try_clone().unwrap());
+            if let Some(mut s) = next {
+                _ = s.write_all(&connection_event(2));
+                refused += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let readers = Arc::new(Mutex::new(vec![bench.reader()]));
+    let rec = bench.reconnector(&readers);
+    thread::spawn(move || rec.run());
+    thread::sleep(Duration::from_millis(3500));
+    readers.lock().unwrap()[0].disconnect().unwrap();
+    let tries = bench.streams.lock().unwrap().len();
+    assert!((2..=4).contains(&tries), "{tries} connections in 3.5 seconds");
+}
