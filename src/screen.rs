@@ -111,10 +111,31 @@ pub const LINE_WIDTH: usize = 20;
 
 /// `line` cut or padded to exactly one screen line. The screen's lines are written
 /// one after another, so a longer one (a long reader or portal name) ran into the
-/// next and scrambled everything shown after it.
+/// next and scrambled everything shown after it. The screen takes one byte per
+/// place and only shows plain ASCII, so any other character is shown as "?".
+/// Before, one like the "é" in "Café" was sent as two bytes, so its line was a
+/// place too long and pushed everything after it along.
 #[cfg_attr(not(target_os = "linux"), allow(unused))]
 pub(crate) fn fit_line(line: &str) -> String {
-    line.chars().chain(std::iter::repeat(' ')).take(LINE_WIDTH).collect()
+    line.chars()
+        .map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' })
+        .chain(std::iter::repeat(' '))
+        .take(LINE_WIDTH)
+        .collect()
+}
+
+/// The three lines under the title while reading, in the order the screen is written
+/// (line 3, line 2, line 4): the first three connected readers, centred. The list can
+/// be empty when the last reader disconnects while the screen is being drawn; before,
+/// that panicked the screen thread and the screen stopped until portal restarted.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn reader_rows(readers: &[String]) -> [String; 3] {
+    let row = |ix: usize| format!("{:^20}", readers.get(ix).map(String::as_str).unwrap_or(""));
+    match readers.len() {
+        0 | 1 => [row(0), row(1), row(2)],
+        2 => [row(0), row(2), row(1)],
+        _ => [row(1), row(0), row(2)],
+    }
 }
 
 /// Days in `month` (1 to 12) of `year`.
@@ -146,12 +167,27 @@ mod tests {
     }
 
     #[test]
+    fn reader_rows_cope_with_any_number_of_readers() {
+        let names = |n: usize| ["A", "B", "C", "D"][..n].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rows = |n: usize| reader_rows(&names(n)).map(|r| r.trim().to_string());
+        // Written as line 3, line 2, line 4.
+        assert_eq!(rows(0), ["", "", ""]);
+        assert_eq!(rows(1), ["A", "", ""]);
+        assert_eq!(rows(2), ["A", "", "B"]);
+        assert_eq!(rows(3), ["B", "A", "C"]);
+        assert_eq!(rows(4), ["B", "A", "C"]);
+    }
+
+    #[test]
     fn every_line_is_one_screen_line() {
         assert_eq!(fit_line("Finish"), "Finish              ");
         assert_eq!(fit_line("A very long reader name indeed"), "A very long reader n");
         assert_eq!(fit_line(""), " ".repeat(LINE_WIDTH));
-        // Counted in characters, not bytes.
-        assert_eq!(fit_line("Café").chars().count(), LINE_WIDTH);
+        // The screen takes bytes, one per place, so every line is exactly 20 of them.
+        assert_eq!(fit_line("Café"), "Caf?                ");
+        assert_eq!(fit_line("Café").len(), LINE_WIDTH);
+        assert_eq!(fit_line("Zürich 🏁 Finish Line Two").len(), LINE_WIDTH);
+        assert_eq!(fit_line("tab\there"), "tab?here            ");
     }
 
     #[test]

@@ -108,7 +108,7 @@ impl CharacterDisplay {
                                                 println!("Error saving setting: {e}");
                                             }
                                         }
-                                        control.sound_board.play_success(control.volume);
+                                        self.sound.notify_custom(SoundType::Success);
                                     }
                                 }
                                 SETTINGS_MENU => {
@@ -224,7 +224,7 @@ impl CharacterDisplay {
                                                 println!("Error saving setting: {e}");
                                             }
                                         }
-                                        control.sound_board.play_success(control.volume);
+                                        self.sound.notify_custom(SoundType::Success);
                                     }
                                 }
                                 SETTINGS_MENU => { // settings menu, max ix SETTINGS_SET_TIME_MANUAL
@@ -380,23 +380,23 @@ impl CharacterDisplay {
                                                         Voice::Emily => {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Custom) {
                                                                 println!("Error changing voice to Custom");
-                                                                control.sound_board.play_custom_not_available(control.volume);
+                                                                self.sound.notify_custom(SoundType::CustomNotAvailable);
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                         Voice::Michael => {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Emily) {
                                                                 println!("Error changing voice to Emily");
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                         Voice::Custom => {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Michael) {
                                                                 println!("Error changing voice to Michael");
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                     }
@@ -661,7 +661,7 @@ impl CharacterDisplay {
                                                     println!("Error saving setting: {e}");
                                                 }
                                             }
-                                            control.sound_board.play_success(control.volume);
+                                            self.sound.notify_custom(SoundType::Success);
                                         }
                                     }
                                 },
@@ -726,22 +726,22 @@ impl CharacterDisplay {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Michael) {
                                                                 println!("Error changing voice to Michael");
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                         Voice::Michael => {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Custom) {
                                                                 println!("Error changing voice to Custom");
-                                                                control.sound_board.play_custom_not_available(control.volume);
+                                                                self.sound.notify_custom(SoundType::CustomNotAvailable);
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                         Voice::Custom => {
                                                             if let Err(_) = control.sound_board.change_voice(Voice::Emily) {
                                                                 println!("Error changing voice to Emily");
                                                             } else {
-                                                                control.sound_board.play_introduction(control.volume);
+                                                                self.sound.notify_custom(SoundType::Introduction);
                                                             }
                                                         },
                                                     }
@@ -957,15 +957,15 @@ impl CharacterDisplay {
                                             let _ = write!(lcd, "{:<20}", "");
                                             match std::process::Command::new("sudo").arg("systemctl").arg("stop").arg("ntpd").status() {
                                                 Ok(_) => {
-                                                    match std::process::Command::new("sudo").arg("ntpd").arg(format!("-q")).arg(format!("-g")).arg(format!("--configfile=/etc/ntpsec/ntp-get.conf")).status() {
+                                                    match socket::command_succeeded(std::process::Command::new("sudo").arg("ntpd").arg("-q").arg("-g").arg("--configfile=/etc/ntpsec/ntp-get.conf").status()) {
                                                         Ok(_) => {
-                                                            match std::process::Command::new("sudo").arg("hwclock").arg("-w").status() {
+                                                            match socket::command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
                                                                 Ok(_) => {
                                                                     self.current_menu[0] = MAIN_MENU;
                                                                     self.current_menu[1] = MAIN_START_READING;
                                                                     self.update_menu();
                                                                     // notify of settings changes
-                                                                    if let Ok(sq) = self.sqlite.try_lock() {
+                                                                    if let Ok(sq) = self.sqlite.lock() {
                                                                         let settings = socket::get_settings(&sq);
                                                                         for (_, sock) in crate::control::client::connected(&self.control_sockets) {
                                                                             _ = socket::write_settings(&sock, &settings);
@@ -1026,7 +1026,7 @@ impl CharacterDisplay {
                                             self.current_menu[1] = MAIN_START_READING;
                                             self.update_menu();
                                             // notify of settings changes
-                                            if let Ok(sq) = self.sqlite.try_lock() {
+                                            if let Ok(sq) = self.sqlite.lock() {
                                                 let settings = socket::get_settings(&sq);
                                                 for (_, sock) in crate::control::client::connected(&self.control_sockets) {
                                                     _ = socket::write_settings(&sock, &settings);
@@ -1254,44 +1254,7 @@ impl CharacterDisplay {
                             }
                         }
                         // END update_readers() code
-                        match info.reader_info.len() {
-                            1 => {
-                                messages.push(format!("{:^20}", info.reader_info[0]));
-                                messages.push(format!("{:^20}", ""));
-                                messages.push(format!("{:^20}", ""));
-                            },
-                            2 => {
-                                messages.push(format!("{:^20}", info.reader_info[0]));
-                                messages.push(format!("{:^20}", ""));
-                                messages.push(format!("{:^20}", info.reader_info[1]));
-                            },
-                            3 => {
-                                messages.push(format!("{:^20}", info.reader_info[1]));
-                                messages.push(format!("{:^20}", info.reader_info[0]));
-                                messages.push(format!("{:^20}", info.reader_info[2]));
-                            },
-                            _ => {
-                                let mut first = 0;
-                                let mut second = 1;
-                                let mut third = 2;
-                                let current_selection = self.current_menu[1] as usize;
-                                let max_ix = info.reader_info.len() - 1;
-                                if current_selection > 1 {
-                                    if current_selection >= max_ix {
-                                        first = max_ix - 2;
-                                        second = max_ix - 1;
-                                        third = max_ix;
-                                    } else {
-                                        first = current_selection - 1;
-                                        second = current_selection;
-                                        third = current_selection + 1;
-                                    }
-                                }
-                                messages.push(format!("{:^20}", info.reader_info[second]));
-                                messages.push(format!("{:^20}", info.reader_info[first]));
-                                messages.push(format!("{:^20}", info.reader_info[third]));
-                            }
-                        }
+                        messages.extend(crate::screen::reader_rows(&info.reader_info));
                         drop(info);
                     },
                     ABOUT_MENU => { // about menu

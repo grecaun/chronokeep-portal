@@ -39,6 +39,14 @@ pub(crate) fn new_interfaces(joined: &HashSet<Ipv4Addr>, current: &[Ipv4Addr]) -
         .collect()
 }
 
+/// The answer to a discovery request: "[name|id|port]". The desktop app reads the
+/// name as everything up to the first "|", so one in the portal's name is sent as
+/// "/". Before, a name like "Finish | Main" gave a reply the app couldn't read, and
+/// it couldn't connect to the portal at all.
+pub(crate) fn discovery_reply(name: &str, server_id: &str, port: u16) -> String {
+    format!("[{}|{}|{}]", name.replace('|', "/"), server_id, port)
+}
+
 /// This computer's IPv4 addresses.
 fn interface_addresses() -> Vec<Ipv4Addr> {
     match if_addrs::get_if_addrs() {
@@ -179,11 +187,11 @@ impl ZeroConf {
                 Ok(rcvd) => { 
                     match rcvd {
                         ZERO_CONF_REQUEST => {
-                            let mut response = format!("[{}|{}|{}]", "Unknown", self.server_id, self.control_port);
+                            let mut response = discovery_reply("Unknown", &self.server_id, self.control_port);
                             if let Ok(sq) = self.sqlite.lock() {
                                 match sq.get_setting(SETTING_PORTAL_NAME) {
                                     Ok(name) => {
-                                        response = format!("[{}|{}|{}]", name.value(), self.server_id, self.control_port)
+                                        response = discovery_reply(name.value(), &self.server_id, self.control_port)
                                     }
                                     Err(e) => {
                                         println!("Error getting server name: {e}")
@@ -226,6 +234,12 @@ impl ZeroConf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bar_in_the_portal_name_doesnt_break_the_discovery_reply() {
+        assert_eq!(discovery_reply("Finish", "AbC123xyZ0", 4488), "[Finish|AbC123xyZ0|4488]");
+        assert_eq!(discovery_reply("Finish | Main", "AbC123xyZ0", 4488), "[Finish / Main|AbC123xyZ0|4488]");
+    }
 
     #[test]
     fn only_interfaces_not_yet_joined_are_joined() {

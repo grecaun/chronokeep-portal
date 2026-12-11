@@ -34,6 +34,7 @@ pub enum State {
 }
 
 pub struct AutoConnector {
+    keepalive: Arc<Mutex<bool>>,
     state: Arc<Mutex<State>>,
     readers: Arc<Mutex<Vec<super::Reader>>>,
     joiners: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -49,6 +50,7 @@ pub struct AutoConnector {
 
 impl AutoConnector {
     pub fn new(
+        keepalive: Arc<Mutex<bool>>,
         state: Arc<Mutex<State>>,
         readers: Arc<Mutex<Vec<super::Reader>>>,
         joiners: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -62,6 +64,7 @@ impl AutoConnector {
         uploader: Arc<uploader::Uploader>,
     ) -> AutoConnector {
         AutoConnector {
+            keepalive,
             state,
             readers,
             joiners,
@@ -98,6 +101,15 @@ impl AutoConnector {
             None => println!("Auto connect is pausing for {} seconds before trying to connect to readers.", wait.as_secs()),
         }
         thread::sleep(wait);
+        self.connect_readers();
+    }
+
+    fn stopping(&self) -> bool {
+        self.keepalive.lock().map(|ka| !*ka).unwrap_or(true)
+    }
+
+    /// Connects every reader set to connect automatically.
+    fn connect_readers(&mut self) {
         if let Ok(mut state) = self.state.lock() {
             *state = State::Running;
         } else {
@@ -109,6 +121,13 @@ impl AutoConnector {
         let mut attempted = false;
         if let Ok(mut readers) = self.readers.lock() {
             for reader in readers.iter_mut() {
+                // Checked with the readers locked, which stopping portal needs to disconnect
+                // them. Before, portal stopped during the wait could connect its readers
+                // after it had disconnected them all.
+                if self.stopping() {
+                    println!("Portal is stopping; not connecting to readers.");
+                    return;
+                }
                 if reader.auto_connect() == AUTO_CONNECT_TRUE {
                     attempted = true;
                     println!("Connecting to reader {}.", reader.nickname());
@@ -226,6 +245,45 @@ mod tests {
         assert!(startup_notification(false, false).is_none());
         assert!(matches!(startup_notification(true, false), Some(Notification::StartReading)));
         assert!(matches!(startup_notification(true, true), Some(Notification::UnableToStartReading)));
+    }
+
+    #[test]
+    fn readers_arent_connected_once_portal_is_stopping() {
+        use crate::{control::sound::Sounds, reader::{Reader, READER_KIND_ZEBRA}, remote::uploader::{info::UploadInfo, Status, Uploader}};
+        let path = "./test_auto_connect_stopping.sqlite";
+        let mut sq = crate::database::sqlite::tests::setup_tests(path);
+        let control = Arc::new(Mutex::new(control::Control::new(&mut sq).unwrap()));
+        let sqlite = Arc::new(Mutex::new(sq));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let reader = Reader::new_no_repeaters(1, String::from(READER_KIND_ZEBRA), String::from("Finish"),
+            String::from("127.0.0.1"), listener.local_addr().unwrap().port(), AUTO_CONNECT_TRUE).unwrap();
+        let readers = Arc::new(Mutex::new(vec![reader]));
+        let keepalive = Arc::new(Mutex::new(false));
+        let sockets: crate::control::client::ControlSockets = Arc::new(Mutex::new(Default::default()));
+        let info = Arc::new(Mutex::new(UploadInfo::new(Status::Unknown, 0, 0)));
+        let uploader = Arc::new(Uploader::new(keepalive.clone(), sqlite.clone(), sockets.clone(), control.clone(), info));
+        let joiners = Arc::new(Mutex::new(Vec::new()));
+        let mut connector = AutoConnector::new(
+            keepalive.clone(),
+            Arc::new(Mutex::new(State::Waiting)),
+            readers,
+            joiners.clone(),
+            sockets,
+            Arc::new(Mutex::new([false; MAX_CONNECTED])),
+            control.clone(),
+            sqlite.clone(),
+            Arc::new(processor::ReadSaver::new(sqlite.clone())),
+            Sounds::new(control.clone(), keepalive.clone()).get_notifier(),
+            notifier::Notifier::new(keepalive, control),
+            uploader,
+        );
+        connector.connect_readers();
+        assert!(joiners.lock().unwrap().is_empty(), "no reading thread started");
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "reader never contacted");
+        drop(connector);
+        drop(sqlite);
+        _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub struct SoundNotifier {
 }
 
 pub enum SoundType {
+    /// A short high tone, like after changing the volume on the screen.
+    Success,
     Volume,
     Introduction,
     StartupFinished,
@@ -214,6 +216,7 @@ impl Sounds {
 fn play_all(board: &sound_board::SoundBoard, volume: f32, sounds: Vec<SoundType>) {
     for sound in sounds {
         match sound {
+            SoundType::Success => board.play_success(volume),
             SoundType::Volume => board.play_volume(volume),
             SoundType::Introduction => board.play_introduction(volume),
             SoundType::StartupFinished => board.play_startup_finished(volume),

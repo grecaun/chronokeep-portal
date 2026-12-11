@@ -119,26 +119,25 @@ pub fn control_loop(
     let listener: TcpListener = socket.into();
 
     // create our zero configuration udp socket struct
-    let zero = match ZeroConf::new(
+    match ZeroConf::new(
         sqlite.clone(),
         &control_port,
         keepalive.clone()
     ) {
-        Ok(zc) => zc,
-        Err(e) => {
-            println!("Error getting zero conf: {e}");
-            return
-        }
-    };
-    // then start the thread and push the join handle to our bunch of handles
-    let z_joiner = thread::spawn(move|| {
-        zero.run_loop();
-    });
-
-    if let Ok(mut j) = joiners.lock() {
-        j.push(z_joiner);
-    } else {
-        println!("Unable to get joiners lock.");
+        Ok(zero) => {
+            // then start the thread and push the join handle to our bunch of handles
+            let z_joiner = thread::spawn(move|| {
+                zero.run_loop();
+            });
+            if let Ok(mut j) = joiners.lock() {
+                j.push(z_joiner);
+            } else {
+                println!("Unable to get joiners lock.");
+            }
+        },
+        // Reading chips matters more than being found on the network. Before, portal
+        // stopped here.
+        Err(e) => println!("Error getting zero conf: {e}. Carrying on, but apps won't be able to find this portal."),
     }
 
     // Serve the web page. It talks to the portal through this control socket,
@@ -224,6 +223,7 @@ pub fn control_loop(
     // create the auto connector for automatically connecting to readers
     let ac_state = Arc::new(Mutex::new(auto_connect::State::Unknown));
     let mut auto_connector = auto_connect::AutoConnector::new(
+        keepalive.clone(),
         ac_state.clone(),
         readers.clone(),
         joiners.clone(),
@@ -425,7 +425,10 @@ pub fn control_loop(
             },
             Err(e) => {
                 if e.kind() != ErrorKind::WouldBlock {
-                    println!("Connection failed. {e}")
+                    println!("Connection failed. {e}");
+                    // Some errors (too many open files) come back at once, every time, so
+                    // trying again straight away would use a whole CPU core.
+                    thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -469,7 +472,7 @@ pub fn control_loop(
     if !join_all(&Arc::new(Mutex::new(vec![read_saver_thread])), THREAD_STOP_WAIT) {
         println!("Read saver didn't stop within {} seconds.", THREAD_STOP_WAIT.as_secs());
     }
-    // Tell clients we're stopping, then give their writer threads a moment to
+    // Tell any client whose thread didn't stop in time, then give their writer threads a moment to
     // send that before the connections close.
     let clients = client::connected(&control_sockets);
     for (_, sock) in &clients {
@@ -1866,6 +1869,13 @@ fn handle_stream(
         if index < MAX_CONNECTED {
             repeaters[index] = false;
         }
+    }
+    // Sent here because portal waits for this thread, which frees the client's slot,
+    // before the end of its own shutdown. Before, it was only sent there, when no
+    // client was left to get it.
+    if keepalive.lock().map(|ka| !*ka).unwrap_or(false) {
+        let time = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S").to_string();
+        _ = write_notification(&client, &APINotification::ShuttingDown, &time);
     }
     _ = write_disconnect(&client);
     // Close once the disconnect message is written.
