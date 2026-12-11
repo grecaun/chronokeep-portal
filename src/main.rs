@@ -57,6 +57,7 @@ fn main() {
     if args.len() > 1 && (args[1].eq_ignore_ascii_case("--quick") || args[1].eq_ignore_ascii_case("-q")) {
         quick = true;
     }
+    let backup_path = backup::backup_path(&sqlite::SQLite::path());
     let restore = sqlite::SQLite::already_exists() == false;
     let mut sqlite = sqlite::SQLite::new().unwrap();
     match sqlite.setup() {
@@ -81,7 +82,7 @@ fn main() {
         Err(e) => println!("Unable to compact database: {e}"),
     }
     if restore {
-        match backup::restore_backup() {
+        match backup::restore_backup(&backup_path) {
             Ok(val) => {
                 backup::restore_readers_and_apis(&mut sqlite, &val);
                 backup::restore_settings(&mut sqlite, &val);
@@ -108,7 +109,7 @@ fn main() {
     // shutdown, restart or update asked for never ran.
     if let Ok(mut sq) = sqlite.lock() {
         match backup::from_database(&mut sq) {
-            Ok(backup) => backup::save_backup(&backup, None),
+            Ok(backup) => backup::save_backup(&backup, &backup_path),
             Err(e) => println!("Unable to make a backup: {e}"),
         }
     }

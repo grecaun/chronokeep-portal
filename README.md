@@ -116,7 +116,7 @@ portal-quit, or the service stopping) goes through the same steps, so no reads a
 7. Only now does portal shut the computer down, restart the service, or run the update
    script, and it waits for that command to finish.
 
-An update request from the control socket or web page is checked first (Linux, script set,
+An update request from the control socket, web page or screen is checked first (Linux, script set,
 script exists); if it can't run, the request fails and portal keeps running.
 
 ## Data and backups
@@ -127,8 +127,8 @@ script exists); if it can't run, the request fails and portal keeps running.
   records whose read or API is gone. It runs a full VACUUM only to switch an older
   database over to auto vacuum (once, which can take a while on a big database), or when
   at least 10% of the file is unused.
-* Every time portal stops it writes `./portal_backup.json` with its settings, readers and
-  APIs (not reads). If portal starts and the database doesn't exist, it restores from that
+* Every time portal stops it writes `portal_backup.json`, in the same folder as the
+  database, with its settings, readers and APIs (not reads). If portal starts and the database doesn't exist, it restores from that
   file.
 
 ## Web page

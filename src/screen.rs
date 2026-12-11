@@ -72,11 +72,6 @@ pub const READING_MENU_NIL: u8 = 0;
 pub const READING_MENU_STOP: u8 = 1;
 pub const READING_MENU_UPLOAD: u8 = 2;
 
-/// The volume, in tenths, one step up or down from `current` (0.0 to 1.0). Worked out
-/// from the live setting: the screen used to step from its own copy, which started
-/// at full volume and was only refreshed when the settings menu opened, so the first
-/// press while reading could jump to full volume.
-#[cfg_attr(not(target_os = "linux"), allow(unused))]
 /// Queues a button press for the screen thread. Waits for the queue, which is only
 /// ever held for a moment: before, a press made while the screen thread held it
 /// was thrown away.
@@ -94,6 +89,11 @@ pub(crate) fn take_presses(queue: &Mutex<Vec<ButtonPress>>) -> Vec<ButtonPress> 
     std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The volume, in tenths, one step up or down from `current` (0.0 to 1.0). Worked out
+/// from the live setting: the screen used to step from its own copy, which started
+/// at full volume and was only refreshed when the settings menu opened, so the first
+/// press while reading could jump to full volume.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
 pub(crate) fn volume_step(current: f32, up: bool) -> u8 {
     let tenths = if current.is_finite() { (current * 10.0).round().clamp(0.0, 10.0) as u8 } else { 10 };
     if up { (tenths + 1).min(10) } else { tenths.saturating_sub(1) }
@@ -122,6 +122,32 @@ pub(crate) fn fit_line(line: &str) -> String {
         .chain(std::iter::repeat(' '))
         .take(LINE_WIDTH)
         .collect()
+}
+
+/// A connected reader's line while reading: its name, cut short if need be, then its
+/// antennas. Before, a name over 11 characters pushed the antennas off the screen.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn reader_line(name: &str, antennas: &str) -> String {
+    let room = LINE_WIDTH.saturating_sub(antennas.len() + 1);
+    let name: String = name.chars().take(room).collect();
+    format!("{} {antennas}", name.trim_end())
+}
+
+/// The battery on the title bar. Blank on a portal with no battery monitor, whose
+/// `voltage` (mV) stays "0": it used to say "cri". Over 110% means charging.
+#[cfg_attr(not(target_os = "linux"), allow(unused))]
+pub(crate) fn battery_label(percent: u8, voltage: &str) -> &'static str {
+    use crate::control::{BATTERY_CHARGING_PERCENT, BATTERY_CRITICAL_PERCENT, BATTERY_LOW_PERCENT};
+    if voltage.trim().parse::<u32>().unwrap_or(0) == 0 {
+        return "   ";
+    }
+    match percent {
+        p if p > BATTERY_CHARGING_PERCENT => "chg",
+        p if p >= 60 => " ok",
+        p if p > BATTERY_LOW_PERCENT => "mid",
+        p if p > BATTERY_CRITICAL_PERCENT => "low",
+        _ => "cri",
+    }
 }
 
 /// The three lines under the title while reading, in the order the screen is written
@@ -176,6 +202,29 @@ mod tests {
         assert_eq!(rows(2), ["A", "", "B"]);
         assert_eq!(rows(3), ["B", "A", "C"]);
         assert_eq!(rows(4), ["B", "A", "C"]);
+    }
+
+    #[test]
+    fn a_long_reader_name_leaves_room_for_its_antennas() {
+        assert_eq!(reader_line("Finish", "--xx"), "Finish --xx");
+        assert_eq!(reader_line("Finish", ""), "Finish ");
+        let line = reader_line("Finish Line Reader Two", "--------");
+        assert_eq!(line, "Finish Line --------");
+        assert_eq!(fit_line(&line), line);
+        // One character, so one place, each.
+        assert_eq!(reader_line("éééééééééééééééé", "----xxxx").chars().count(), LINE_WIDTH);
+    }
+
+    #[test]
+    fn battery_label_matches_the_warnings() {
+        assert_eq!(battery_label(0, "0"), "   ");
+        assert_eq!(battery_label(150, "13900"), "chg");
+        assert_eq!(battery_label(100, "13700"), " ok");
+        assert_eq!(battery_label(31, "12950"), "mid");
+        // The same levels the low and critical warnings are sent at.
+        assert_eq!(battery_label(30, "12945"), "low");
+        assert_eq!(battery_label(15, "12715"), "cri");
+        assert_eq!(battery_label(0, "9000"), "cri");
     }
 
     #[test]

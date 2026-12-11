@@ -1070,10 +1070,25 @@ impl CharacterDisplay {
                                 UPDATE_MENU => {
                                     if self.current_menu[1] == 1 {
                                         let _ = lcd.clear();
-                                        let _ = lcd.show_display(false);
-                                        // Only stops the program; main does the update once every
-                                        // thread has stopped and all reads are saved.
-                                        exit::begin(&self.control, &self.keepalive, exit::ExitAction::Update, self.control_port);
+                                        // Checked first, as the control socket does. Before, portal stopped
+                                        // and stayed stopped when there was no update script to run.
+                                        match exit::check(exit::ExitAction::Update, std::env::consts::OS, std::env::var(socket::UPDATE_SCRIPT_ENV).ok()) {
+                                            Ok(()) => {
+                                                let _ = lcd.show_display(false);
+                                                // Only stops the program; main does the update once every
+                                                // thread has stopped and all reads are saved.
+                                                exit::begin(&self.control, &self.keepalive, exit::ExitAction::Update, self.control_port);
+                                            },
+                                            Err(e) => {
+                                                println!("error updating: {e}");
+                                                let _ = lcd.home();
+                                                let _ = write!(lcd, "{:<20}", "");
+                                                let _ = write!(lcd, "{:<20}", "");
+                                                let _ = write!(lcd, "{:^20}", "Unable to update");
+                                                let _ = write!(lcd, "{:<20}", "");
+                                                thread::sleep(Duration::from_secs(2));
+                                            },
+                                        }
                                     }
                                     self.current_menu[0] = MAIN_MENU;
                                     self.current_menu[1] = MAIN_START_READING;
@@ -1172,17 +1187,7 @@ impl CharacterDisplay {
             if let Ok(mut info) = self.info.lock() {
                 info.title_bar.replace_range(0..14, format!("{:<14}", date_time.format("%m-%d %H:%M:%S")).as_str());
                 if let Ok(control) = self.control.lock() {
-                    if control.battery > 135 {
-                        info.title_bar.replace_range(17..20, "chg");
-                    } else if control.battery >= 60 {
-                        info.title_bar.replace_range(17..20, " ok");
-                    } else if control.battery >= 30 {
-                        info.title_bar.replace_range(17..20, "mid");
-                    } else if control.battery >= 15 {
-                        info.title_bar.replace_range(17..20, "low");
-                    } else {
-                        info.title_bar.replace_range(17..20, "cri");
-                    }
+                    info.title_bar.replace_range(17..20, crate::screen::battery_label(control.battery, &control.battery_voltage));
                 }
                 let mut upload_status = " ";
                 if let Ok(up_info) = self.upload_info.lock() {
@@ -1236,18 +1241,8 @@ impl CharacterDisplay {
                                 if let Some(is_con) = read.is_connected() {
                                     if is_con {
                                         if let Ok(ants) = read.antennas.lock() {
-                                            info.reader_info.push(
-                                                format!("{} {}{}{}{}{}{}{}{}",
-                                                    read.nickname(),
-                                                    reader::helpers::antenna_status_str(ants[0]),
-                                                    reader::helpers::antenna_status_str(ants[1]),
-                                                    reader::helpers::antenna_status_str(ants[2]),
-                                                    reader::helpers::antenna_status_str(ants[3]),
-                                                    reader::helpers::antenna_status_str(ants[4]),
-                                                    reader::helpers::antenna_status_str(ants[5]),
-                                                    reader::helpers::antenna_status_str(ants[6]),
-                                                    reader::helpers::antenna_status_str(ants[7]),
-                                                ));
+                                            let shown: String = ants.iter().take(8).map(|a| reader::helpers::antenna_status_str(*a)).collect();
+                                            info.reader_info.push(crate::screen::reader_line(read.nickname(), &shown));
                                         }
                                     }
                                 }

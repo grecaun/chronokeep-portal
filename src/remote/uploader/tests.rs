@@ -186,7 +186,8 @@ fn stop_while_a_start_is_waiting_ends_stopped() {
         thread::sleep(Duration::from_millis(1));
     }
     up.stop();
-    assert_eq!(up.status(), Status::Stopping);
+    // Nothing had got going, so there's nothing left to finish stopping.
+    assert_eq!(up.status(), Status::Stopped);
     drop(held);
     waiting.recv_timeout(Duration::from_secs(5)).expect("cancelled run returned");
     assert_eq!(up.status(), Status::Stopped);
@@ -445,6 +446,17 @@ fn the_error_total_counts_each_failed_request_once() {
     run.recv_timeout(Duration::from_secs(10)).expect("stopped");
     let failed = batches_a.lock().unwrap().len();
     assert_eq!(up.info.lock().unwrap().total_errors, failed);
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stopping_when_nothing_is_running_is_already_stopped() {
+    let path = "./test_uploader_stop_idle.sqlite";
+    let (up, sqlite) = uploader(path);
+    up.stop();
+    assert_eq!(up.status(), Status::Stopped);
     drop(up);
     drop(sqlite);
     _ = std::fs::remove_file(path);

@@ -56,3 +56,11 @@ fn test_update() {
     }
     finalize_tests(unique_path);
 }
+
+#[test]
+fn the_database_path_can_be_set() {
+    let path = |p: Option<&str>| super::super::path_or_default(p.map(String::from));
+    assert_eq!(path(Some("/portal/chronokeep-portal.sqlite")), std::path::Path::new("/portal/chronokeep-portal.sqlite"));
+    assert_eq!(path(None), std::path::Path::new(super::super::DATABASE_URI));
+    assert_eq!(path(Some("")), std::path::Path::new(super::super::DATABASE_URI));
+}

@@ -117,7 +117,7 @@ fn a_saved_backup_reads_back_the_same() {
     let mut b = backup();
     b.screen_type = Some(String::from(crate::types::TYPE_SCREEN_PCF8574T));
     b.beep_ignore = Some(15);
-    save_backup(&b, Some(path));
+    save_backup(&b, Path::new(path));
     let text = std::fs::read_to_string(path).unwrap();
     _ = std::fs::remove_file(path);
     let back: Backup = serde_json::from_str(&text).unwrap();
@@ -155,4 +155,10 @@ fn a_backup_from_the_database_restores_the_same_portal() {
     drop(restored);
     _ = std::fs::remove_file(from);
     _ = std::fs::remove_file(to);
+}
+
+#[test]
+fn the_backup_is_kept_next_to_the_database() {
+    assert_eq!(backup_path(Path::new("/portal/chronokeep-portal.sqlite")), Path::new("/portal/portal_backup.json"));
+    assert_eq!(backup_path(Path::new("./chronokeep-portal.sqlite")), Path::new("./portal_backup.json"));
 }

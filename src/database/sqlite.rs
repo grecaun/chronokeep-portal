@@ -22,7 +22,7 @@ use crate::database::DBError;
 use crate::reader;
 
 use std::env;
-use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 #[cfg(test)]
@@ -73,6 +73,10 @@ const REFRESH_UPLOADED: &str = "UPDATE chip_reads SET uploaded = CASE
             )
         THEN 1 ELSE 0 END";
 
+fn path_or_default(path: Option<String>) -> PathBuf {
+    PathBuf::from(path.filter(|p| !p.trim().is_empty()).unwrap_or(String::from(DATABASE_URI)))
+}
+
 pub struct SQLite {
     conn: rusqlite::Connection,
 }
@@ -101,25 +105,15 @@ struct TempReader {
 
 impl SQLite {
     pub fn new() -> Result<SQLite, DBError> {
-        if let Ok(db_path) = env::var(DATABASE_PATH_ENV) {
-            let new_conn = rusqlite::Connection::open(db_path);
-            match new_conn {
-                Ok(c) => 
-                    Ok(SQLite {
-                        conn: c,
-                    }),
-                Err(e) => Err(DBError::ConnectionError(e.to_string()))
-            }
-        } else {
-            let new_conn = rusqlite::Connection::open(DATABASE_URI);
-            match new_conn {
-                Ok(c) => 
-                    Ok(SQLite {
-                        conn: c,
-                    }),
-                Err(e) => Err(DBError::ConnectionError(e.to_string()))
-            }
+        match rusqlite::Connection::open(SQLite::path()) {
+            Ok(c) => Ok(SQLite { conn: c }),
+            Err(e) => Err(DBError::ConnectionError(e.to_string()))
         }
+    }
+
+    /// Where the database is: PORTAL_DATABASE_PATH, or DATABASE_URI if that isn't set.
+    pub fn path() -> PathBuf {
+        path_or_default(env::var(DATABASE_PATH_ENV).ok())
     }
 
     /// The most recently saved reads, newest first, with their database id.
@@ -192,11 +186,11 @@ impl SQLite {
         Ok(pages * page_size)
     }
 
+    /// Whether the database was there before portal opened it. Before, this always
+    /// looked for it at DATABASE_URI, so with PORTAL_DATABASE_PATH set every start
+    /// looked like the first one, and restored the backup over the real database.
     pub fn already_exists() -> bool {
-        match Path::try_exists(Path::new(DATABASE_URI)) {
-            Ok(val) => val,
-            Err(_) => false,
-        }
+        SQLite::path().try_exists().unwrap_or(false)
     }
 
     fn update(&mut self, old_version: u16, new_version: u16) -> Result<(), DBError> {

@@ -16,13 +16,20 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{path::Path, fs::File, io::Read};
+use std::{path::{Path, PathBuf}, fs::File, io::Read};
 
 use serde::{Serialize, Deserialize};
 
 use crate::{network::api, reader, sound_board::Voice};
 
-pub const BACKUP_FILE_PATH: &str = "./portal_backup.json";
+pub const BACKUP_FILE_NAME: &str = "portal_backup.json";
+
+/// Where the backup goes: next to the database. Before, it went in the folder portal
+/// was started from, which is "/" for the installed service, where portal usually
+/// can't write, so there was no backup to restore.
+pub fn backup_path(database: &Path) -> PathBuf {
+    database.with_file_name(BACKUP_FILE_NAME)
+}
 
 #[derive(Serialize,  Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -50,8 +57,7 @@ pub struct Backup {
     pub api: Vec<api::Api>,
 }
 
-pub fn restore_backup() -> Result<Backup, &'static str> {
-    let path = Path::new(BACKUP_FILE_PATH);
+pub fn restore_backup(path: &Path) -> Result<Backup, &'static str> {
     let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(e) => {
@@ -173,11 +179,7 @@ pub fn restore_settings(sqlite: &mut crate::database::sqlite::SQLite, backup: &B
 #[cfg(test)]
 mod tests;
 
-pub fn save_backup(backup: &Backup, back_path: Option<&str>) {
-    let mut path = Path::new(BACKUP_FILE_PATH);
-    if let Some(b_path) = back_path {
-        path = Path::new(b_path);
-    }
+pub fn save_backup(backup: &Backup, path: &Path) {
     let file = match File::create(&path) {
         Ok(file) => file,
         Err(e) => {

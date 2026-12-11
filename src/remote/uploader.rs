@@ -178,7 +178,12 @@ impl Uploader {
         // Ends the current run (and any run still waiting to start).
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut r) = self.status.lock() {
-            *r = Status::Stopping
+            // With no run going there's nothing to finish stopping, so it would have
+            // said "stopping" for good.
+            *r = match *r {
+                Status::Running | Status::Stopping => Status::Stopping,
+                Status::Stopped | Status::Unknown => Status::Stopped,
+            };
         }
         // let everyone know we're stopping
         self.update_control_socks(0);
