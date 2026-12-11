@@ -231,10 +231,13 @@ pub fn upload_all_reads(
 /// Manual Upload). The database is locked only to load the reads and to record
 /// which were uploaded, never during the upload, and no other lock is needed, so
 /// readers and everything else keep running while it uploads. Returns the number
-/// of failed upload requests.
+/// of failed upload requests. Stops when `keep_going` says to, as when portal is stopping:
+/// before, it carried on, so a stop waited its full limit for the screen and then cut the
+/// upload off without recording what had been sent.
 pub fn upload_saved_reads(
     http_client: &reqwest::blocking::Client,
     sqlite: &Arc<Mutex<sqlite::SQLite>>,
+    keep_going: &dyn Fn() -> bool,
 ) -> usize {
     let (apis, reads) = {
         let Ok(sq) = sqlite.lock() else { return 0 };
@@ -263,8 +266,11 @@ pub fn upload_saved_reads(
     }
     let mut errors = 0;
     for api in &apis {
+        if !keep_going() {
+            break;
+        }
         println!("Uploading {} reads to {} at {}", reads.len(), api.nickname(), api.uri());
-        let outcome = upload_reads_to(http_client, api, &reads, &|| still_wanted(sqlite, api));
+        let outcome = upload_reads_to(http_client, api, &reads, &|| keep_going() && still_wanted(sqlite, api));
         println!("Uploaded {} reads to {} at {}. Error count: {}", outcome.uploaded.len(), api.nickname(), api.uri(), outcome.errors);
         errors += outcome.errors;
         record_uploaded(sqlite, api, &outcome.uploaded);

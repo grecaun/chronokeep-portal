@@ -932,3 +932,34 @@ fn a_reader_that_refuses_is_not_tried_again_straight_away() {
     let tries = bench.streams.lock().unwrap().len();
     assert!((2..=4).contains(&tries), "{tries} connections in 3.5 seconds");
 }
+
+#[test]
+fn a_reader_is_listened_to_while_portal_connects_to_others() {
+    let bench = Bench::new("./test_zebra_readers_locked.sqlite");
+    let readers = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = bench.reader();
+    reader.set_readers(readers.clone());
+    let handle = bench.connect(&mut reader);
+    let mut end = bench.reader_end();
+    end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    // The list is locked while portal connects to another reader.
+    let others = readers.lock().unwrap();
+    send(&mut end, &connection_event(0));
+    while reader.is_connected() != Some(true) {
+        let (kind, id) = received(&mut end);
+        let status = reader.status.lock().unwrap().clone();
+        let Some(answer) = expected_response(&status) else { continue };
+        let body = if kind == message_types::CUSTOM_MESSAGE {
+            [&[0, 0, 0, 161, parameter_types::MOTO_PURGE_TAGS_RESPONSE as u8][..], &success()].concat()
+        } else {
+            success()
+        };
+        send(&mut end, &message(answer, id, &body));
+    }
+    thread::sleep(Duration::from_millis(200));
+    send(&mut end, &message(message_types::KEEPALIVE, 77, &[]));
+    assert_eq!(received(&mut end), (message_types::KEEPALIVE_ACK, 77), "answered while the list is locked");
+    drop(others);
+    _ = reader.disconnect();
+    assert!(finishes(&handle));
+}

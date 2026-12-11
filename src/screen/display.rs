@@ -471,7 +471,7 @@ impl CharacterDisplay {
                                     }
                                     if manual_upload {
                                         if let Some(c) = &http_client {
-                                            remote_util::upload_saved_reads(c, &self.sqlite);
+                                            remote_util::upload_saved_reads(c, &self.sqlite, &|| self.keepalive.lock().map(|ka| *ka).unwrap_or(false));
                                         }
                                     }
                                     self.update_settings();
@@ -814,7 +814,7 @@ impl CharacterDisplay {
                                     }
                                     if manual_upload {
                                         if let Some(c) = &http_client {
-                                            remote_util::upload_saved_reads(c, &self.sqlite);
+                                            remote_util::upload_saved_reads(c, &self.sqlite, &|| self.keepalive.lock().map(|ka| *ka).unwrap_or(false));
                                         }
                                     }
                                     self.update_settings();
@@ -1018,7 +1018,7 @@ impl CharacterDisplay {
                                             let _ = write!(lcd, "{:^20}", "Uploading . . .");
                                             let _ = write!(lcd, "{:<20}", "");
                                             if let Some(c) = &http_client {
-                                                remote_util::upload_saved_reads(c, &self.sqlite);
+                                                remote_util::upload_saved_reads(c, &self.sqlite, &|| self.keepalive.lock().map(|ka| *ka).unwrap_or(false));
                                             }
                                         }
                                         _ => {

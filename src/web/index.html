@@ -351,7 +351,7 @@
         </div>
         <p class="hint" id="auto-upload-hint">Takes effect right away.</p>
         <label>Upload interval
-          <span class="range-row"><input name="upload_interval" type="range" min="1" max="120" step="1"><output data-for="upload_interval" data-unit="time">0</output></span>
+          <span class="range-row"><input name="upload_interval" type="range" min="1" max="180" step="1"><output data-for="upload_interval" data-unit="time">0</output></span>
         </label>
         <p class="hint">Reads upload at this interval, or as soon as 25 new reads come in.</p>
         <button type="button" id="upload-now">Upload reads…</button>
@@ -795,7 +795,7 @@ function fillSettings() {
   form.voice.value = v[S.voice] || "emily";
   // Values outside the slider's range snap to the nearest end.
   form.beep_ignore.value = clampNum(v[S.beep_ignore], 0, 600, 60);
-  form.upload_interval.value = clampNum(v[S.upload_interval], 1, 120, 5);
+  form.upload_interval.value = clampNum(v[S.upload_interval], 1, 180, 5);
   renderRangeOutputs();
   form.enable_ntfy.checked = (v[S.enable_ntfy] || "").toLowerCase() === "true";
   // Older portals saved a blank URL as "/".
@@ -857,7 +857,7 @@ $("settings-save").addEventListener("click", async () => {
     play_sound: String(form.play_sound.checked),
     volume: String(Number(form.volume.value) / 10), voice: form.voice.value,
     beep_ignore: String(clampNum(form.beep_ignore.value, 0, 600, 60)),
-    upload_interval: String(clampNum(form.upload_interval.value, 1, 120, 5)),
+    upload_interval: String(clampNum(form.upload_interval.value, 1, 180, 5)),
     enable_ntfy: String(form.enable_ntfy.checked), ntfy_url: form.ntfy_url.value.trim(),
     ntfy_topic: form.ntfy_topic.value.trim(), ntfy_user: form.ntfy_user.value.trim(), ntfy_pass: form.ntfy_pass.value.trim(),
   };

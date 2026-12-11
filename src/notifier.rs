@@ -61,7 +61,8 @@ pub struct Notifier {
     keepalive: Arc<Mutex<bool>>,
     control: Arc<Mutex<Control>>,
     notifications: Arc<Mutex<Vec<(Notification, String, i8)>>>,
-    api_notifications: Arc<Mutex<Vec<(Api, APINotification)>>>,
+    /// With the database, to check the API is still turned on when its turn comes.
+    api_notifications: Arc<Mutex<Vec<(Api, APINotification, Arc<Mutex<crate::database::sqlite::SQLite>>)>>>,
     waiter: Arc<(Mutex<bool>, Condvar)>,
     /// Set by stop(): send what's queued, then finish.
     stopped: Arc<AtomicBool>,
@@ -137,13 +138,13 @@ impl Notifier {
             return;
         }
         for api in remote_apis(sqlite) {
-            self.send_api_notification(&api, notification.clone());
+            self.send_api_notification(&api, notification.clone(), sqlite);
         }
     }
 
-    pub fn send_api_notification(&self, api: &Api, note: APINotification) {
+    pub fn send_api_notification(&self, api: &Api, note: APINotification, sqlite: &Arc<Mutex<crate::database::sqlite::SQLite>>) {
         if let Ok(mut notifications) = self.api_notifications.lock() {
-            notifications.push((api.clone(), note));
+            notifications.push((api.clone(), note, sqlite.clone()));
         }
         let (lock, cvar) = &*self.waiter;
         let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -311,11 +312,16 @@ impl Notifier {
                 }
             };
             // Send notifications to Chronokeep APIs
-            let mut api_list: Vec<(Api, APINotification)> = vec!();
+            let mut api_list: Vec<(Api, APINotification, Arc<Mutex<crate::database::sqlite::SQLite>>)> = vec!();
             if let Ok(mut notifications) = self.api_notifications.lock() {
                 api_list.append(&mut notifications);
             }
-            for (api, note) in api_list.iter() {
+            for (api, note, sqlite) in api_list.iter() {
+                // It may have been turned off, changed or removed while this waited its turn
+                // behind slow requests. Nothing is sent to a turned off API.
+                if !remote_util::still_wanted(sqlite, api) {
+                    continue;
+                }
                 let url = api.uri();
                 let Some(headers) = construct_api_headers(api.token()) else {
                     println!("Unable to send a notification to {}: the API key has characters that can't be sent", api.nickname());

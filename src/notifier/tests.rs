@@ -59,7 +59,7 @@ fn notifier_for(sqlite: &Arc<Mutex<sqlite::SQLite>>, auto_remote: bool) -> Notif
 /// The Remote APIs (by token) a notification has been queued for.
 fn queued_for(notifier: &Notifier) -> Vec<String> {
     let mut tokens: Vec<String> = notifier.api_notifications.lock().unwrap().iter()
-        .map(|(api, note)| {
+        .map(|(api, note, _)| {
             assert!(matches!(note, APINotification::HighTemp), "unexpected notification {note:?}");
             String::from(api.token())
         })
@@ -176,7 +176,8 @@ fn notifications_queued_while_stopping_are_still_sent() {
     let path = "./test_notifier_stop_sends.sqlite";
     let sqlite = Arc::new(Mutex::new(setup_tests(path)));
     let (url, got) = fake_api();
-    let api = Api::new(1, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("k"), url, true, false, String::new());
+    sqlite.lock().unwrap().save_api(&Api::new(0, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("k"), url, true, false, String::new())).unwrap();
+    let api = remote_apis(&sqlite).remove(0);
     let control = Control::new(&mut sqlite.lock().unwrap()).unwrap();
     let keepalive = Arc::new(Mutex::new(false));
     let notifier = Notifier::new(keepalive, Arc::new(Mutex::new(control)));
@@ -188,7 +189,7 @@ fn notifications_queued_while_stopping_are_still_sent() {
     });
     // Portal is already stopping; the old notifier would have finished by now.
     std::thread::sleep(Duration::from_millis(200));
-    notifier.send_api_notification(&api, APINotification::ShuttingDown);
+    notifier.send_api_notification(&api, APINotification::ShuttingDown, &sqlite);
     notifier.stop();
     done_rx.recv_timeout(Duration::from_secs(10)).expect("the notifier stopped");
     assert_eq!(*got.lock().unwrap(), ["POST /notifications/save HTTP/1.1"]);
@@ -299,4 +300,25 @@ fn the_ntfy_address_and_topic_are_joined_with_one_slash() {
     assert_eq!(ntfy_address("https://ntfy.sh/", "finish"), "https://ntfy.sh/finish");
     assert_eq!(ntfy_address("https://ntfy.sh", "finish"), "https://ntfy.sh/finish");
     assert_eq!(ntfy_address(" https://ntfy.sh/ ", " /finish "), "https://ntfy.sh/finish");
+}
+
+#[test]
+fn a_notification_queued_for_an_api_then_turned_off_is_not_sent() {
+    let path = "./test_notifier_turned_off_queued.sqlite";
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let (url, got) = fake_api();
+    let with = |id: i64, enabled: bool| Api::new(id, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("k"), url.clone(), enabled, false, String::new());
+    let id = sqlite.lock().unwrap().save_api(&with(0, true)).unwrap();
+    let notifier = notifier_for(&sqlite, true);
+    let http = remote_util::http_client(Duration::from_secs(5)).unwrap();
+    notifier.send_remote_notification(APINotification::HighTemp, &sqlite);
+    notifier.send_queued(&http, false);
+    assert_eq!(got.lock().unwrap().len(), 1, "sent while it's on");
+    notifier.send_remote_notification(APINotification::HighTemp, &sqlite);
+    sqlite.lock().unwrap().save_api(&with(id, false)).unwrap();
+    notifier.send_queued(&http, false);
+    assert_eq!(got.lock().unwrap().len(), 1, "nothing once it's off");
+    drop(notifier);
+    drop(sqlite);
+    _ = fs::remove_file(path);
 }

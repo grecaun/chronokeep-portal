@@ -231,7 +231,7 @@ fn saved_reads_upload_without_holding_the_database() {
         sq.save_api(&Api::new(0, String::from("Off"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE), String::from("k2"), String::from(&url), false, false, String::new())).unwrap();
         sq.save_reads(&reads(150)).unwrap();
     }
-    let errors = upload_saved_reads(&client(), &sqlite);
+    let errors = upload_saved_reads(&client(), &sqlite, &|| true);
     assert_eq!(errors, 0);
     assert_eq!(*batches.lock().unwrap(), vec![100, 50], "one enabled Remote API, in batches of 100");
     let locked = locked.lock().unwrap().clone();
@@ -260,7 +260,7 @@ fn saved_reads_go_to_every_enabled_api() {
         sq.save_reads(&reads(130)).unwrap();
         vec![a, b]
     };
-    assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
+    assert_eq!(upload_saved_reads(&client(), &sqlite, &|| true), 0);
     assert_eq!(*batches_a.lock().unwrap(), vec![100, 30]);
     assert_eq!(*batches_b.lock().unwrap(), vec![100, 30]);
     assert!(batches_off.lock().unwrap().is_empty(), "a turned off API gets nothing");
@@ -279,7 +279,7 @@ fn saved_reads_with_no_remote_api_sends_nothing() {
     let path = "./test_upload_saved_reads_none.sqlite";
     let sqlite = Arc::new(Mutex::new(setup_tests(path)));
     sqlite.lock().unwrap().save_reads(&reads(5)).unwrap();
-    assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
+    assert_eq!(upload_saved_reads(&client(), &sqlite, &|| true), 0);
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
@@ -370,7 +370,7 @@ fn upload_with_change(path: &str, change: fn(&Api) -> Api) -> (Vec<usize>, usize
         let a = api_for(&url);
         sq.save_api(&Api::new(0, String::from(a.nickname()), String::from(a.kind()), String::from(a.token()), url, true, false, String::new())).unwrap()
     };
-    assert_eq!(upload_saved_reads(&client(), &sqlite), 0);
+    assert_eq!(upload_saved_reads(&client(), &sqlite, &|| true), 0);
     let left = sqlite.lock().unwrap().get_reads_not_uploaded_to(id, 10_000).unwrap().len();
     let sent = batches.lock().unwrap().clone();
     _ = std::fs::remove_file(path);
@@ -400,4 +400,24 @@ fn an_upload_that_stops_says_why() {
     let (url, _) = fake_remote(Mode::Status(401));
     let out = upload_reads_to(&client(), &api_for(&url), &reads(2), &|| true);
     assert!(out.unavailable.unwrap().contains("401"));
+}
+
+#[test]
+fn a_saved_reads_upload_stops_with_portal_and_records_what_was_sent() {
+    let path = "./test_upload_saved_reads_stopping.sqlite";
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let (url, batches) = fake_remote(Mode::Ok);
+    {
+        let mut sq = sqlite.lock().unwrap();
+        sq.save_api(&Api::new(0, String::from("A"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("ka"), url, true, false, String::new())).unwrap();
+        sq.save_reads(&reads(250)).unwrap();
+    }
+    // Portal is told to stop during the first batch.
+    let sent = batches.clone();
+    upload_saved_reads(&client(), &sqlite, &move || sent.lock().unwrap().is_empty());
+    assert_eq!(*batches.lock().unwrap(), vec![100]);
+    let done = sqlite.lock().unwrap().get_all_reads().unwrap().iter().filter(|r| r.uploaded() == read::READ_UPLOADED_TRUE).count();
+    assert_eq!(done, 100);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
 }

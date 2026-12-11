@@ -454,12 +454,19 @@ pub fn connect(
                         if let Some(rec) = t_reconnector.as_mut() {
                             rec.reset_attempts();
                         }
-                        if let Ok(u_readers) = t_readers.lock() {
-                            for (_, sock) in crate::control::client::connected(&t_control_sockets) {
-                                println!("Sending reader list!");
-                                _ = socket::write_reader_list(&sock, &*u_readers);
+                        // On its own thread, as the readers are locked while portal connects to any
+                        // of them. Before, this reader wasn't listened to until portal was done with
+                        // the others (seconds, if one couldn't be reached), and chips it read
+                        // meanwhile were given the time portal got round to them.
+                        let (l_readers, l_control_sockets) = (t_readers.clone(), t_control_sockets.clone());
+                        thread::spawn(move || {
+                            if let Ok(u_readers) = l_readers.lock() {
+                                for (_, sock) in crate::control::client::connected(&l_control_sockets) {
+                                    println!("Sending reader list!");
+                                    _ = socket::write_reader_list(&sock, &*u_readers);
+                                }
                             }
-                        }
+                        });
                     }
                     /*
                         End of reading loop
