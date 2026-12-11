@@ -16,7 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{fs::File, io::{BufReader, Cursor}, ops::Deref, path::Path, sync::{Arc, Mutex, MutexGuard}};
+use std::{fs::File, io::{BufReader, Cursor}, path::Path, sync::{Arc, Mutex, MutexGuard}};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,8 @@ pub(crate) fn claim_shutdown_sound() -> bool {
 #[derive(Clone)]
 pub struct SoundBoard {
     current_voice: Arc<Mutex<Voice>>,
+    /// Held while a sound plays, so sounds are played one at a time.
+    playing: Arc<Mutex<()>>,
     custom_available: bool,
 }
 
@@ -129,14 +131,19 @@ impl SoundBoard {
                 Path::new(CUSTOM_INTRODUCTION).exists() &&
                 Path::new(CUSTOM_STARTUP_FINISHED).exists() &&
                 Path::new(CUSTOM_STARTUP_IN_PROGRESS).exists(),
-            current_voice: Arc::new(Mutex::new(voice))
+            current_voice: Arc::new(Mutex::new(voice)),
+            playing: Arc::new(Mutex::new(())),
         }
     }
 
-    /// The voice lock. A sound that panicked while holding it doesn't stop every
-    /// later sound, beeps included.
-    fn lock_voice(&self) -> Result<MutexGuard<'_, Voice>, ()> {
-        Ok(self.current_voice.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Waits for any sound already playing to end, and returns the voice to use. Sounds wait
+    /// while the guard is held. The voice itself isn't locked while a sound plays: the screen
+    /// and settings requests read it while holding the portal's settings, which readers need
+    /// to process chips, so before, a spoken message could hold up reading until it ended.
+    /// A sound that panicked doesn't stop every later sound, beeps included.
+    fn begin_sound(&self) -> (Voice, MutexGuard<'_, ()>) {
+        let playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
+        (self.get_voice(), playing)
     }
 
     pub fn custom_available(&self) -> bool {
@@ -148,31 +155,22 @@ impl SoundBoard {
             println!("Custom voice is not available at this time.");
             return Err(())
         }
-        if let Ok(mut voice) = self.lock_voice() {
-            *voice = new_voice;
-        }
+        *self.current_voice.lock().unwrap_or_else(|e| e.into_inner()) = new_voice;
         Ok(())
     }
 
     pub fn get_voice(&self) -> Voice {
-        let mut output = Voice::Emily;
-        if let Ok(voice) = self.lock_voice() {
-            match voice.deref() {
-                Voice::Emily => output = Voice::Emily,
-                Voice::Michael => output = Voice::Michael,
-                Voice::Custom => output = Voice::Custom,
-            }
-        }
-        return output
+        self.current_voice.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn play_started(&self, volume: f32) {
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_START);
                         match rodio::Decoder::new(slice) {
@@ -201,12 +199,13 @@ impl SoundBoard {
     }
 
     pub fn play_startup_finished(&self, volume: f32) {
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_STARTUP_FINISHED);
                         match rodio::Decoder::new(slice) {
@@ -240,12 +239,13 @@ impl SoundBoard {
         if !claim_shutdown_sound() {
             return;
         }
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_SHUTDOWN);
                         match rodio::Decoder::new(slice) {
@@ -274,12 +274,13 @@ impl SoundBoard {
     }
 
     pub fn play_introduction(&self, volume: f32) {
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_INTRODUCTION);
                         match rodio::Decoder::new(slice) {
@@ -308,12 +309,13 @@ impl SoundBoard {
     }
 
     pub fn play_custom_not_available(&self, volume: f32) {
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Michael => {
                         let slice = Cursor::new(MICHAEL_CUSTOM_NOT_AVAILABLE);
                         match rodio::Decoder::new(slice) {
@@ -335,12 +337,13 @@ impl SoundBoard {
     }
 
     pub fn play_startup_in_progress(&self, volume: f32) {
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice = Cursor::new(EMILY_STARTUP_IN_PROGRESS);
                         match rodio::Decoder::new(slice) {
@@ -370,12 +373,13 @@ impl SoundBoard {
 
     pub fn play_volume(&self, volume: f32) {
         let number: i32 = (volume * 10.0).trunc() as i32;
-        if let Ok(voice) = self.lock_voice() {
+        {
+            let (voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
                 player.set_volume(volume);
-                match voice.deref() {
+                match voice {
                     Voice::Emily => {
                         let slice: Cursor<&[u8]>;
                         match number {
@@ -444,7 +448,8 @@ impl SoundBoard {
 
     /// Plays a beep. False if the speaker couldn't be opened.
     pub fn play_sound(&self, volume: f32) -> bool {
-        if let Ok(_voice) = self.lock_voice() {
+        {
+            let (_voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -459,7 +464,8 @@ impl SoundBoard {
     }
 
     pub fn play_connected(&self, volume: f32) {
-        if let Ok(_voice) = self.lock_voice() {
+        {
+            let (_voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -477,7 +483,8 @@ impl SoundBoard {
     }
 
     pub fn play_success(&self, volume: f32) {
-        if let Ok(_voice) = self.lock_voice() {
+        {
+            let (_voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -490,7 +497,8 @@ impl SoundBoard {
     }
 
     pub fn play_disconnected(&self, volume: f32) {
-        if let Ok(_voice) = self.lock_voice() {
+        {
+            let (_voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -513,7 +521,8 @@ impl SoundBoard {
     }
 
     pub fn play_malfunction(&self, volume: f32) {
-        if let Ok(_voice) = self.lock_voice() {
+        {
+            let (_voice, _playing) = self.begin_sound();
             if let Ok(mut handle) = rodio::DeviceSinkBuilder::open_default_sink() {
                 handle.log_on_drop(false);
                 let player = rodio::Player::connect_new(&handle.mixer());
@@ -549,5 +558,28 @@ impl Voice {
             "custom" => Voice::Custom,
             _ => Voice::Emily,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_voice_can_be_read_and_changed_while_a_sound_plays() {
+        let board = SoundBoard::new(Voice::Emily);
+        let (voice, playing) = board.begin_sound();
+        assert_eq!(voice, Voice::Emily);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut other = board.clone();
+        std::thread::spawn(move || {
+            _ = other.change_voice(Voice::Michael);
+            _ = tx.send(other.get_voice());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(Voice::Michael), "not held up by the sound");
+        // Another sound does wait for this one.
+        assert!(board.playing.try_lock().is_err());
+        drop(playing);
+        assert_eq!(board.begin_sound().0, Voice::Michael);
     }
 }

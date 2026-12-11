@@ -6,7 +6,7 @@ QUIT_SERVICE_NAME=portal-quit
 UPDATE_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/update.sh'
 UNINSTALL_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/uninstall.sh'
 
-VERSION=4
+VERSION=5
 
 help_function()
 {
@@ -38,6 +38,8 @@ done
 if ! [[ -e ${DEST}run.sh ]] || [[ $FORCE_CREATE == true ]]; then
     echo "---------- Creating portal run script ----------"
     echo "------------------------------------------------"
+    # A new file, since the service may still be running the old one and bash reads scripts as it goes.
+    sudo rm -f ${DEST}run.sh
     echo "#!/bin/bash" | sudo tee ${DEST}run.sh > /dev/null 2>&1
     echo | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
     echo "export PORTAL_UPDATE_SCRIPT=\"${DEST}update.sh\"" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
@@ -50,8 +52,10 @@ if ! [[ -e ${DEST}run.sh ]] || [[ $FORCE_CREATE == true ]]; then
     echo "export PORTAL_ENTER_BUTTON=26" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
     echo "export PORTAL_ZEBRA_SHIFT=True" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
     echo | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
+    # Without pipefail the script ends with ts's result, so systemd never saw portal fail and never restarted it.
+    echo "set -o pipefail" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
     echo "now=\`date +%Y-%m-%d\`" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
-    echo "${DEST}chronokeep-portal \$1 | ts '[%Y-%m-%d %H:%M:%S]' >> ${DEST}logs/\${now}-portal.log 2>&1" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
+    echo "${DEST}chronokeep-portal \$1 2>&1 | ts '[%Y-%m-%d %H:%M:%S]' >> ${DEST}logs/\${now}-portal.log 2>&1" | sudo tee -a ${DEST}run.sh > /dev/null 2>&1
     sudo chown $USER:root ${DEST}run.sh
     sudo chmod +x ${DEST}run.sh
 fi;

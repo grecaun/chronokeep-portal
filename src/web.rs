@@ -163,9 +163,11 @@ impl Hub {
     fn subscribe(&self) -> (u64, mpsc::Receiver<String>) {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        // Tell the new page whether the portal connection is up.
-        _ = tx.send(bridge_message(self.bridge_connected.load(Ordering::SeqCst)));
         if let Ok(mut subs) = self.subscribers.lock() {
+            // Tell the new page whether the portal connection is up. Read with the list
+            // locked, so a change is either seen here or sent to this page as well. Before,
+            // one in between left the page showing the wrong state until the next change.
+            _ = tx.send(bridge_message(self.bridge_connected.load(Ordering::SeqCst)));
             subs.push((id, tx));
         }
         (id, rx)

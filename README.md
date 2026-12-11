@@ -114,7 +114,10 @@ portal-quit, or the service stopping) goes through the same steps, so no reads a
 5. Settings, readers and APIs are written to the backup file.
 6. The shutdown sound plays (once, however portal was stopped).
 7. Only now does portal shut the computer down, restart the service, or run the update
-   script, and it waits for that command to finish.
+   script, and it waits for that command to finish. If the update script didn't restart
+   portal (nothing new to install, or the update failed), portal restarts itself.
+
+If portal stops because something broke, it ends with an error so the service starts it again.
 
 An update request from the control socket, web page or screen is checked first (Linux, script set,
 script exists); if it can't run, the request fails and portal keeps running.

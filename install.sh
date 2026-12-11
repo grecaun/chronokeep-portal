@@ -138,7 +138,7 @@ sudo systemctl enable ${SERVICE_NAME}
 echo "------------ Starting portal service -----------"
 echo "------------------------------------------------"
 sudo systemctl start ${SERVICE_NAME}
-if ! [[ -e /etc/sudoers.d/chronoportal ]] || [[ $FORCE_CREATE == true ]]; then
+if ! [[ -e /etc/sudoers.d/chronoportal ]] || [[ $FORCE_CREATE == "-f" ]]; then
     echo "----------- Setting up nopasswd sudo -----------"
     echo "------------------------------------------------"
     if [[ -e /etc/sudoers.d/010_pi-nopasswd ]]; then

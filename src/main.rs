@@ -104,6 +104,8 @@ fn main() {
     let keepalive: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
     // Returns once every thread has stopped and all reads are saved.
     control::socket::control_loop(sqlite.clone(), &control, keepalive.clone(), quick);
+    // Nobody asked portal to stop if it's still meant to be running: something broke.
+    let broke = keepalive.lock().map(|ka| *ka).unwrap_or(true);
     let exit_action = control.lock().map(|c| c.exit_action).unwrap_or_default();
     // A database error here only skips the backup. Before, it panicked, and the
     // shutdown, restart or update asked for never ran.
@@ -122,4 +124,9 @@ fn main() {
     };
     // Shut down, restart or update now that everything is saved.
     control::exit::run(exit_action);
+    if broke {
+        // The service only starts portal again when it ends with an error.
+        println!("Portal stopped because of an error.");
+        std::process::exit(1);
+    }
 }

@@ -317,10 +317,10 @@ pub fn control_loop(
     }
 
     // play a sound to let the user know we've booted up fully and can accept control connections
-    if let Ok(control) = control.lock() {
-        if control.play_sound {
-            control.sound_board.play_started(control.volume);
-        }
+    // The control lock isn't held while it plays, since readers and clients need it.
+    let started = control.lock().ok().filter(|c| c.play_sound).map(|c| (c.sound_board.clone(), c.volume));
+    if let Some((board, volume)) = started {
+        board.play_started(volume);
     }
 
     let date_time: DateTime<Local> = SystemTime::now().into();
@@ -583,7 +583,6 @@ fn push_received(pending: &mut Vec<u8>, buffer: &mut String, data: &[u8]) {
     }
 }
 
-/// Ok if a command ran and exited successfully, otherwise an error saying why.
 /// What to do about a client, given when portal last heard from it.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ClientKeepalive {
@@ -608,6 +607,7 @@ pub(crate) fn client_keepalive(last_received_at: Instant, now: Instant) -> Clien
     }
 }
 
+/// Ok if a command ran and exited successfully, otherwise an error saying why.
 pub(crate) fn command_succeeded(result: std::io::Result<std::process::ExitStatus>) -> Result<(), String> {
     match result {
         Ok(status) if status.success() => Ok(()),

@@ -36,8 +36,8 @@ if ! [[ -e /home/$USER/portal-quit ]]; then
 fi;
 echo "------- Setting git directories as safe. -------"
 echo "------------------------------------------------"
-git config --global --add safe.direcotry /home/$USER/portal
-git config --global --add safe.direcotry /home/$USER/portal-quit
+git config --global --add safe.directory /home/$USER/portal
+git config --global --add safe.directory /home/$USER/portal-quit
 if ! [[ -e /portal/ ]]; then
     echo "---------- Creating portal directory. ----------"
     echo "------------------------------------------------"

@@ -97,3 +97,39 @@ fn check_update_needs_an_existing_script() {
     // Any existing file passes (Cargo.toml stands in for the script).
     assert_eq!(check(ExitAction::Update, "linux", Some(String::from("./Cargo.toml"))), Ok(()));
 }
+
+/// Runs `update_then_restart` with a script that gives these results, returning what ran.
+fn update_with(results: &[bool]) -> Vec<String> {
+    let mut results = results.iter();
+    let mut ran = Vec::new();
+    update_then_restart("./no-such-update-script.sh", |program, args| {
+        ran.push(format!("{program} {}", args.join(" ")).trim().to_string());
+        program != "sudo" && *results.next().expect("script run too many times")
+    });
+    ran
+}
+
+#[test]
+fn portal_starts_again_when_the_update_script_didnt_restart_it() {
+    let (script, restart) = ("./no-such-update-script.sh", "sudo systemctl restart portal");
+    // Nothing to install.
+    assert_eq!(update_with(&[true]), [script, restart]);
+    // The script replaced itself with a newer one and asked to be run again.
+    assert_eq!(update_with(&[false, true]), [script, script, restart]);
+    // It can't run at all.
+    assert_eq!(update_with(&[false, false]), [script, script, restart]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_update_script_is_made_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("portal-update-test-{}.sh", std::process::id()));
+    fs::write(&path, "#!/bin/bash\nexit 0\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let name = path.to_str().unwrap();
+    assert!(!run_command(name, &[]), "not executable yet");
+    make_executable(name);
+    assert!(run_command(name, &[]));
+    _ = fs::remove_file(&path);
+}

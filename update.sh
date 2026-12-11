@@ -8,7 +8,7 @@ UNINSTALL_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-porta
 PORTAL_REPO_URL='https://api.github.com/repos/grecaun/chronokeep-portal/releases/latest'
 QUIT_REPO_URL='https://api.github.com/repos/grecaun/chronokeep-portal-quit/releases/latest'
 
-VERSION=8
+VERSION=9
 
 # Check OS type & architecture
 OS=$(uname)
@@ -41,7 +41,7 @@ if ! [[ -e ${DEST}update.sh ]]; then
     echo "------------------------------------------------"
     curl -L ${UPDATE_SCRIPT_URL} -o ${DEST}update.sh > /dev/null 2>&1
     sudo chown $USER:root ${DEST}update.sh
-    sudo chmod +x ${DEST}update.sh
+    chmod +x ${DEST}update.sh || sudo chmod +x ${DEST}update.sh
     echo "------- Please re-run the updated script -------"
     echo "------------------------------------------------"
     exit 1
@@ -55,7 +55,7 @@ else
             echo "------------------------------------------------"
             mv ${DEST}update_tmp.sh ${DEST}update.sh
             sudo chown $USER:root ${DEST}update.sh
-            sudo chmod +x ${DEST}update.sh
+            chmod +x ${DEST}update.sh || sudo chmod +x ${DEST}update.sh
             echo "------- Please re-run the updated script -------"
             echo "------------------------------------------------"
             exit 1
@@ -67,7 +67,7 @@ else
         echo "------------------------------------------------"
         curl -L ${UPDATE_SCRIPT_URL} -o ${DEST}update.sh > /dev/null 2>&1
         sudo chown $USER:root ${DEST}update.sh
-        sudo chmod +x ${DEST}update.sh
+        chmod +x ${DEST}update.sh || sudo chmod +x ${DEST}update.sh
         echo "------- Please re-run the updated script -------"
         echo "------------------------------------------------"
         exit 1
@@ -80,7 +80,7 @@ if ! [[ -e ${DEST}files.sh ]]; then
     echo "------------------------------------------------"
     curl -L ${FILES_SCRIPT_URL} -o ${DEST}files.sh > /dev/null 2>&1
     sudo chown $USER:root ${DEST}files.sh
-    sudo chmod +x ${DEST}files.sh
+    chmod +x ${DEST}files.sh || sudo chmod +x ${DEST}files.sh
     ${DEST}files.sh -f # Always run in force mode after update or create. Not run with sudo, files.sh refuses to run as root.
 else
     OLD_SCRIPT_VERS=`cat ${DEST}files.sh | grep ^VERSION= | sed 's/VERSION=//'`
@@ -92,7 +92,7 @@ else
             echo "------------------------------------------------"
             mv ${DEST}files_tmp.sh ${DEST}files.sh
             sudo chown $USER:root ${DEST}files.sh
-            sudo chmod +x ${DEST}files.sh
+            chmod +x ${DEST}files.sh || sudo chmod +x ${DEST}files.sh
             ${DEST}files.sh -f # Always run in force mode after update or create. Not run with sudo, files.sh refuses to run as root.
         else
             rm ${DEST}files_tmp.sh
@@ -102,7 +102,7 @@ else
         echo "------------------------------------------------"
         curl -L ${FILES_SCRIPT_URL} -o ${DEST}files.sh > /dev/null 2>&1
         sudo chown $USER:root ${DEST}files.sh
-        sudo chmod +x ${DEST}files.sh
+        chmod +x ${DEST}files.sh || sudo chmod +x ${DEST}files.sh
         ${DEST}files.sh -f # Always run in force mode after update or create. Not run with sudo, files.sh refuses to run as root.
     fi;
 fi;
@@ -113,7 +113,7 @@ if ! [[ -e ${DEST}uninstall.sh ]]; then
     echo "------------------------------------------------"
     curl -L ${UNINSTALL_SCRIPT_URL} -o ${DEST}uninstall.sh > /dev/null 2>&1
     sudo chown $USER:root ${DEST}uninstall.sh
-    sudo chmod +x ${DEST}uninstall.sh
+    chmod +x ${DEST}uninstall.sh || sudo chmod +x ${DEST}uninstall.sh
 else
     OLD_SCRIPT_VERS=`cat ${DEST}uninstall.sh | grep ^VERSION= | sed 's/VERSION=//'`
     if [[ $OLD_SCRIPT_VERS -ge 0 ]]; then
@@ -124,7 +124,7 @@ else
             echo "------------------------------------------------"
             mv ${DEST}uninstall_tmp.sh ${DEST}uninstall.sh
             sudo chown $USER:root ${DEST}uninstall.sh
-            sudo chmod +x ${DEST}uninstall.sh
+            chmod +x ${DEST}uninstall.sh || sudo chmod +x ${DEST}uninstall.sh
         else
             rm ${DEST}uninstall_tmp.sh
         fi;
@@ -133,7 +133,7 @@ else
         echo "------------------------------------------------"
         curl -L ${UNINSTALL_SCRIPT_URL} -o ${DEST}uninstall.sh > /dev/null 2>&1
         sudo chown $USER:root ${DEST}uninstall.sh
-        sudo chmod +x ${DEST}uninstall.sh
+        chmod +x ${DEST}uninstall.sh || sudo chmod +x ${DEST}uninstall.sh
     fi;
 fi;
 echo "------------ Checking portal service -----------"
@@ -170,7 +170,17 @@ if [[ -e ${SERVICE_FILE} ]]; then
     fi;
     rm -f ${SERVICE_TMP}
 fi;
+echo "---------- Checking portal run script ----------"
+echo "------------------------------------------------"
+# Without pipefail run.sh ends with ts's result, so systemd never saw portal fail and never restarted it.
+# The 2>&1 puts portal's own error messages in the log.
+if [[ -e ${DEST}run.sh ]] && grep -q '| ts ' ${DEST}run.sh && ! grep -q 'pipefail' ${DEST}run.sh; then
+    sed -i -e '1a set -o pipefail' -e '/2>&1 | ts /!s/ | ts / 2>\&1 | ts /' ${DEST}run.sh
+    echo "----------- Portal run script updated ----------"
+    echo "------------------------------------------------"
+fi;
 # Check if the main Portal software is up to date.
+PORTAL_UPDATED=false
 echo "----- Checking latest Portal release version ---"
 echo "------------------------------------------------"
 LATEST_PORTAL=`curl ${PORTAL_REPO_URL} 2>&1 | grep tag_name | sed -e "s/[\":,]//g" | sed -e "s/tag_name//" | sed -e "s/v//"`
@@ -195,13 +205,17 @@ if [[ ${LATEST_PORTAL_VERSION_MAJOR} -gt ${CURRENT_PORTAL_MAJOR} ]] ||
     echo "---- New version found! Updating Portal now ----"
     echo "------------------------------------------------"
     DOWNLOAD_URL=`curl ${PORTAL_REPO_URL} 2>&1 | grep browser_download_url | grep ${TARGET} | sed -e "s/[\",]//g" | sed -e "s/browser_download_url://"`
-    curl -L ${DOWNLOAD_URL} -o ${DEST}release-portal.tar.gz
-    gunzip ${DEST}release-portal.tar.gz
-    tar -xf ${DEST}release-portal.tar -C ${DEST}
-    rm ${DEST}release-portal.tar
-    sudo systemctl restart ${SERVICE_NAME}
-    echo "------------- Portal update complete -----------"
-    echo "------------------------------------------------"
+    if curl -fL ${DOWNLOAD_URL} -o ${DEST}release-portal.tar.gz &&
+        gunzip -f ${DEST}release-portal.tar.gz &&
+        tar -xf ${DEST}release-portal.tar -C ${DEST}; then
+        PORTAL_UPDATED=true
+        echo "------------- Portal update complete -----------"
+        echo "------------------------------------------------"
+    else
+        echo "Unable to download the new version. Portal was not updated."
+        echo "------------------------------------------------"
+    fi;
+    rm -f ${DEST}release-portal.tar ${DEST}release-portal.tar.gz
 else
     echo "----------- Portal already up to date ----------"
     echo "------------------------------------------------"
@@ -232,15 +246,23 @@ if [[ ${LATEST_QUIT_VERSION_MAJOR} -gt ${CURRENT_QUIT_MAJOR} ]] ||
     echo "- New version found! Updating Portal Quit now. -"
     echo "------------------------------------------------"
     DOWNLOAD_URL=`curl ${QUIT_REPO_URL} 2>&1 | grep browser_download_url | grep ${TARGET} | sed -e "s/[\",]//g" | sed -e "s/browser_download_url://"`
-    curl -L ${DOWNLOAD_URL} -o ${DEST}release-portal-quit.tar.gz
-    gunzip ${DEST}release-portal-quit.tar.gz
-    tar -xf ${DEST}release-portal-quit.tar -C ${DEST}
-    rm ${DEST}release-portal-quit.tar
-    echo "---------- Portal Quit update complete ---------"
-    echo "------------------------------------------------"
+    if curl -fL ${DOWNLOAD_URL} -o ${DEST}release-portal-quit.tar.gz &&
+        gunzip -f ${DEST}release-portal-quit.tar.gz &&
+        tar -xf ${DEST}release-portal-quit.tar -C ${DEST}; then
+        echo "---------- Portal Quit update complete ---------"
+        echo "------------------------------------------------"
+    else
+        echo "Unable to download the new version. Portal Quit was not updated."
+        echo "------------------------------------------------"
+    fi;
+    rm -f ${DEST}release-portal-quit.tar ${DEST}release-portal-quit.tar.gz
 else
     echo "--------- Portal Quit already up to date -------"
     echo "------------------------------------------------"
 fi
 echo "------------- Update is finished! --------------"
 echo "------------------------------------------------"
+# Last, because it ends this script when portal itself ran it.
+if [[ $PORTAL_UPDATED == true ]]; then
+    sudo systemctl restart ${SERVICE_NAME}
+fi;

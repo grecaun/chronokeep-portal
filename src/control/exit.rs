@@ -116,11 +116,67 @@ pub fn run(action: ExitAction) {
             return;
         }
     };
+    if action == ExitAction::Update {
+        update_then_restart(&program, run_command);
+        return;
+    }
     println!("Sending {action:?} command to the OS.");
-    match Command::new(&program).args(&args).status() {
-        Ok(status) if status.success() => println!("{action:?} command sent to OS successfully."),
-        Ok(status) => println!("{action:?} command failed: {status}"),
-        Err(e) => println!("Error sending {action:?} command: {e}"),
+    if run_command(&program, &args) {
+        println!("{action:?} command sent to OS successfully.");
+    }
+}
+
+/// Runs a command and waits for it. True if it ran and succeeded.
+fn run_command(program: &str, args: &[String]) -> bool {
+    match Command::new(program).args(args).status() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            println!("{program} failed: {status}");
+            false
+        },
+        Err(e) => {
+            println!("Error running {program}: {e}");
+            false
+        },
+    }
+}
+
+/// How many times the update script is run. It stops with an error after replacing itself
+/// with a newer version, asking to be run again.
+const UPDATE_ATTEMPTS: usize = 2;
+
+/// Runs the update script, then starts portal again. The script restarts the service itself
+/// when it installs something, which ends this program, so getting past it means portal
+/// wasn't restarted. Before, updating when there was nothing to install, or when the script
+/// updated itself first, left portal stopped.
+fn update_then_restart<F: FnMut(&str, &[String]) -> bool>(script: &str, mut run: F) {
+    for _ in 0..UPDATE_ATTEMPTS {
+        println!("Running the update script.");
+        make_executable(script);
+        if run(script, &[]) {
+            break;
+        }
+    }
+    println!("Portal wasn't restarted by the update script; restarting it now.");
+    if let Ok(Some((program, args))) = ExitAction::Restart.command(None) {
+        run(&program, &args);
+    }
+}
+
+/// Makes sure the update script can be run. It replaces itself when there's a newer version,
+/// and marks that executable with sudo, which needs a password portal doesn't have.
+fn make_executable(_path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(_path) {
+            let mode = meta.permissions().mode();
+            if mode & 0o100 == 0 {
+                if let Err(e) = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(mode | 0o755)) {
+                    println!("Unable to make {_path} executable: {e}");
+                }
+            }
+        }
     }
 }
 
