@@ -18,7 +18,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Keeping the reader list in step with the database when a reader is saved.
 
-use crate::control::socket::{apply_saved_reader, command_succeeded, reader_id_for_save};
+use crate::control::socket::{apply_saved_reader, command_succeeded, reader_id_for_save, set_clock};
 use crate::database::{sqlite::tests::setup_tests, Database};
 use crate::reader::{self, Reader};
 
@@ -97,6 +97,24 @@ fn a_command_that_runs_but_fails_is_an_error() {
         assert!(command_succeeded(std::process::Command::new("true").status()).is_ok());
         assert!(command_succeeded(std::process::Command::new("false").status()).is_err());
     }
+}
+
+#[test]
+fn the_time_is_set_even_without_a_hardware_clock() {
+    // Runs the commands, with those starting with `failing` not working.
+    let set = |failing: &str| {
+        let mut ran = Vec::new();
+        let result = set_clock(|args| {
+            ran.push(args.join(" "));
+            if args[0] == failing { Err(String::from("failed")) } else { Ok(()) }
+        }, &["date", "--set=now"]);
+        (result.is_ok(), ran)
+    };
+    let both = vec![String::from("date --set=now"), String::from("hwclock -w")];
+    assert_eq!(set(""), (true, both.clone()));
+    assert_eq!(set("hwclock"), (true, both));
+    // A time that couldn't be set isn't saved to the hardware clock.
+    assert_eq!(set("date"), (false, vec![String::from("date --set=now")]));
 }
 
 #[test]

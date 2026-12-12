@@ -616,6 +616,23 @@ pub(crate) fn command_succeeded(result: std::io::Result<std::process::ExitStatus
     }
 }
 
+/// Runs a command with sudo. Err says why it didn't work.
+pub(crate) fn sudo(args: &[&str]) -> Result<(), String> {
+    command_succeeded(std::process::Command::new("sudo").args(args).status())
+}
+
+/// Sets this computer's clock by running `command`, then saves the time to the hardware
+/// clock. `run` runs a command. Not being able to save it only goes in the log: there may be
+/// no hardware clock (a Raspberry Pi doesn't come with one), and the time was still set.
+/// Before, that was reported as the time not being set.
+pub(crate) fn set_clock(mut run: impl FnMut(&[&str]) -> Result<(), String>, command: &[&str]) -> Result<(), String> {
+    run(command)?;
+    if let Err(e) = run(&["hwclock", "-w"]) {
+        println!("The time was set, but not on the hardware clock: {e}");
+    }
+    Ok(())
+}
+
 /// The id to save a reader under: `id` if it has one, otherwise that of a listed reader
 /// with the same name (ignoring case), so adding a reader again updates it. Before, that
 /// added a second row when the case differed (the database's names are case-sensitive),
@@ -1768,18 +1785,8 @@ fn handle_stream(
                         "linux" => {
                             // A command that runs but fails (say, a time date can't read) is an
                             // error too; before, only one that couldn't start was.
-                            match command_succeeded(std::process::Command::new("sudo").arg("date").arg(format!("--set={time}")).status()) {
-                                Ok(_) => {
-                                    match command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
-                                        Ok(_) => {
-                                            no_error = write_time(&client)
-                                        },
-                                        Err(e) => {
-                                            println!("error setting time: {e}");
-                                            no_error = write_error(&client, errors::Errors::ServerError { message: format!("error setting time: {e}") })
-                                        }
-                                    }
-                                },
+                            match set_clock(sudo, &["date", &format!("--set={time}")]) {
+                                Ok(_) => no_error = write_time(&client),
                                 Err(e) => {
                                     println!("error setting time: {e}");
                                     no_error = write_error(&client, errors::Errors::ServerError { message: format!("error setting time: {e}") })

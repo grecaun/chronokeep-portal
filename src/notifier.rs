@@ -56,13 +56,27 @@ pub fn remote_apis(sqlite: &Arc<Mutex<crate::database::sqlite::SQLite>>) -> Vec<
     }
 }
 
+/// A notification waiting to be sent to a Remote API.
+struct ApiNote {
+    api: Api,
+    note: APINotification,
+    /// To check the API is still turned on when its turn comes.
+    sqlite: Arc<Mutex<crate::database::sqlite::SQLite>>,
+    /// When it happened, which can be well before it's sent.
+    when: String,
+    /// Times it's been tried again.
+    retry: i8,
+}
+
+/// Times a notification that couldn't be sent is tried again.
+const MAX_RETRIES: i8 = 5;
+
 #[derive(Clone)]
 pub struct Notifier {
     keepalive: Arc<Mutex<bool>>,
     control: Arc<Mutex<Control>>,
     notifications: Arc<Mutex<Vec<(Notification, String, i8)>>>,
-    /// With the database, to check the API is still turned on when its turn comes.
-    api_notifications: Arc<Mutex<Vec<(Api, APINotification, Arc<Mutex<crate::database::sqlite::SQLite>>)>>>,
+    api_notifications: Arc<Mutex<Vec<ApiNote>>>,
     waiter: Arc<(Mutex<bool>, Condvar)>,
     /// Set by stop(): send what's queued, then finish.
     stopped: Arc<AtomicBool>,
@@ -144,7 +158,13 @@ impl Notifier {
 
     pub fn send_api_notification(&self, api: &Api, note: APINotification, sqlite: &Arc<Mutex<crate::database::sqlite::SQLite>>) {
         if let Ok(mut notifications) = self.api_notifications.lock() {
-            notifications.push((api.clone(), note, sqlite.clone()));
+            notifications.push(ApiNote {
+                api: api.clone(),
+                note,
+                sqlite: sqlite.clone(),
+                when: Utc::now().naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                retry: 0,
+            });
         }
         let (lock, cvar) = &*self.waiter;
         let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,7 +322,7 @@ impl Notifier {
                             },
                             Err(e) => {
                                 println!("Error sending notification: {e}");
-                                if *retry < 5 && !stopping {
+                                if *retry < MAX_RETRIES && !stopping {
                                     if let Ok(mut notifications) = self.notifications.lock() {
                                         notifications.push((note.clone(), time.clone(), *retry + 1));
                                     }
@@ -312,11 +332,12 @@ impl Notifier {
                 }
             };
             // Send notifications to Chronokeep APIs
-            let mut api_list: Vec<(Api, APINotification, Arc<Mutex<crate::database::sqlite::SQLite>>)> = vec!();
+            let mut api_list: Vec<ApiNote> = vec!();
             if let Ok(mut notifications) = self.api_notifications.lock() {
                 api_list.append(&mut notifications);
             }
-            for (api, note, sqlite) in api_list.iter() {
+            for queued in api_list {
+                let ApiNote { api, note, sqlite, when, retry } = &queued;
                 // It may have been turned off, changed or removed while this waited its turn
                 // behind slow requests. Nothing is sent to a turned off API.
                 if !remote_util::still_wanted(sqlite, api) {
@@ -332,7 +353,7 @@ impl Notifier {
                     .json(&remote::requests::SaveNotificationRequest {
                         notification: RemoteNotification {
                             kind: note.clone(),
-                            when: Utc::now().naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                            when: when.clone()
                         }
                     })
                     .send() {
@@ -345,7 +366,16 @@ impl Notifier {
                             }
                         },
                         Err(e) => {
-                            println!("error trying to talk to api: {e}")
+                            println!("error trying to talk to api: {e}");
+                            // Tried again, as for ntfy. Before, a battery or temperature warning
+                            // was lost if the network was down for a moment, since each is only
+                            // sent once.
+                            if *retry < MAX_RETRIES && !stopping {
+                                let again = ApiNote { retry: retry + 1, ..queued };
+                                if let Ok(mut notifications) = self.api_notifications.lock() {
+                                    notifications.push(again);
+                                }
+                            }
                         }
                     };
             }

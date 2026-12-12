@@ -957,23 +957,16 @@ impl CharacterDisplay {
                                             let _ = write!(lcd, "{:<20}", "");
                                             match std::process::Command::new("sudo").arg("systemctl").arg("stop").arg("ntpd").status() {
                                                 Ok(_) => {
-                                                    match socket::command_succeeded(std::process::Command::new("sudo").arg("ntpd").arg("-q").arg("-g").arg("--configfile=/etc/ntpsec/ntp-get.conf").status()) {
+                                                    match socket::set_clock(socket::sudo, &["ntpd", "-q", "-g", "--configfile=/etc/ntpsec/ntp-get.conf"]) {
                                                         Ok(_) => {
-                                                            match socket::command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
-                                                                Ok(_) => {
-                                                                    self.current_menu[0] = MAIN_MENU;
-                                                                    self.current_menu[1] = MAIN_START_READING;
-                                                                    self.update_menu();
-                                                                    // notify of settings changes
-                                                                    if let Ok(sq) = self.sqlite.lock() {
-                                                                        let settings = socket::get_settings(&sq);
-                                                                        for (_, sock) in crate::control::client::connected(&self.control_sockets) {
-                                                                            _ = socket::write_settings(&sock, &settings);
-                                                                        }
-                                                                    }
-                                                                },
-                                                                Err(e) => {
-                                                                    println!("error setting hardware clock: {e}");
+                                                            self.current_menu[0] = MAIN_MENU;
+                                                            self.current_menu[1] = MAIN_START_READING;
+                                                            self.update_menu();
+                                                            // notify of settings changes
+                                                            if let Ok(sq) = self.sqlite.lock() {
+                                                                let settings = socket::get_settings(&sq);
+                                                                for (_, sock) in crate::control::client::connected(&self.control_sockets) {
+                                                                    _ = socket::write_settings(&sock, &settings);
                                                                 }
                                                             }
                                                         },
@@ -1129,21 +1122,14 @@ impl CharacterDisplay {
                                         let _ = write!(lcd, "{:<20}", "");
                                         match std::env::consts::OS {
                                             "linux" => {
-                                                match crate::control::socket::command_succeeded(std::process::Command::new("sudo").arg("date")
-                                                    .arg(format!("--set={:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                                                        self.year, self.month, self.day, self.hour, self.minute, self.seconds)).status())
+                                                match socket::set_clock(socket::sudo, &["date",
+                                                    &format!("--set={:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                                                        self.year, self.month, self.day, self.hour, self.minute, self.seconds)])
                                                 {
                                                     Ok(_) => {
-                                                        match crate::control::socket::command_succeeded(std::process::Command::new("sudo").arg("hwclock").arg("-w").status()) {
-                                                            Ok(_) => {
-                                                                self.current_menu[0] = SETTINGS_MENU;
-                                                                self.current_menu[1] = SETTINGS_MENU_SET_TIME_MANUAL;
-                                                                self.update_menu();
-                                                            },
-                                                            Err(e) => {
-                                                                println!("error setting time: {e}");
-                                                            }
-                                                        }
+                                                        self.current_menu[0] = SETTINGS_MENU;
+                                                        self.current_menu[1] = SETTINGS_MENU_SET_TIME_MANUAL;
+                                                        self.update_menu();
                                                     },
                                                     Err(e) => {
                                                         println!("error setting time: {e}");

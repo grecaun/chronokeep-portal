@@ -568,6 +568,9 @@ function snapDialog(d) {
 }
 
 function openDialog(d) {
+  // A browser can keep the answer from last time when a dialog is closed with Esc, which
+  // would save or upload again.
+  d.returnValue = "";
   d.showModal();
   snapDialog(d);
 }
@@ -581,7 +584,6 @@ function confirmAction(title, text, okLabel = "OK") {
     $("confirm-text").textContent = text;
     $("confirm-ok").textContent = okLabel;
     d.onclose = () => resolve(d.returnValue === "ok");
-    d.returnValue = "";
     openDialog(d);
   });
 }

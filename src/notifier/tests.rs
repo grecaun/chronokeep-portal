@@ -59,7 +59,7 @@ fn notifier_for(sqlite: &Arc<Mutex<sqlite::SQLite>>, auto_remote: bool) -> Notif
 /// The Remote APIs (by token) a notification has been queued for.
 fn queued_for(notifier: &Notifier) -> Vec<String> {
     let mut tokens: Vec<String> = notifier.api_notifications.lock().unwrap().iter()
-        .map(|(api, note, _)| {
+        .map(|ApiNote { api, note, .. }| {
             assert!(matches!(note, APINotification::HighTemp), "unexpected notification {note:?}");
             String::from(api.token())
         })
@@ -300,6 +300,34 @@ fn the_ntfy_address_and_topic_are_joined_with_one_slash() {
     assert_eq!(ntfy_address("https://ntfy.sh/", "finish"), "https://ntfy.sh/finish");
     assert_eq!(ntfy_address("https://ntfy.sh", "finish"), "https://ntfy.sh/finish");
     assert_eq!(ntfy_address(" https://ntfy.sh/ ", " /finish "), "https://ntfy.sh/finish");
+}
+
+#[test]
+fn a_warning_an_api_could_not_be_sent_is_tried_again() {
+    let path = "./test_notifier_api_retry.sqlite";
+    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    // Nothing is listening here yet, as when the network is down.
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let api = Api::new(0, String::from("a"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("k"), format!("http://{address}/"), true, false, String::new());
+    sqlite.lock().unwrap().save_api(&api).unwrap();
+    let notifier = notifier_for(&sqlite, true);
+    let http = remote_util::http_client(Duration::from_secs(5)).unwrap();
+    notifier.send_remote_notification(APINotification::HighTemp, &sqlite);
+    let happened = notifier.api_notifications.lock().unwrap()[0].when.clone();
+    notifier.send_queued(&http, false);
+    assert_eq!(queued_for(&notifier), ["k"], "kept for another try");
+    assert_eq!(notifier.api_notifications.lock().unwrap()[0].when, happened);
+    for _ in 0..MAX_RETRIES {
+        notifier.send_queued(&http, false);
+    }
+    assert!(queued_for(&notifier).is_empty(), "given up on after {MAX_RETRIES} more");
+    // Not kept when portal is stopping.
+    notifier.send_remote_notification(APINotification::HighTemp, &sqlite);
+    notifier.send_queued(&http, true);
+    assert!(queued_for(&notifier).is_empty());
+    drop(notifier);
+    drop(sqlite);
+    _ = fs::remove_file(path);
 }
 
 #[test]
