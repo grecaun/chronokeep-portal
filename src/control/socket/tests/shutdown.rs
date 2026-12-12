@@ -66,3 +66,14 @@ fn clients_are_told_portal_is_shutting_down() {
     assert!(got[0].contains("SHUTTING_DOWN"), "{got:?}");
     assert!(got[1].contains("disconnect"), "{got:?}");
 }
+
+#[test]
+fn restart_and_shutdown_only_stop_portal_where_they_can_be_done() {
+    for (command, path) in [("restart", "./test_refused_restart.sqlite"), ("shutdown", "./test_refused_shutdown.sqlite")] {
+        // Only records what to do; nothing is run outside of `main`.
+        let got = super::serve(path, true, Arc::new(Mutex::new(Vec::new())), &format!("{{\"command\":\"{command}\"}}\n"));
+        let stopping = got.iter().any(|l| l.contains("SHUTTING_DOWN"));
+        let refused = got.iter().any(|l| l.contains("not supported on this platform"));
+        assert_eq!((stopping, refused), (cfg!(target_os = "linux"), cfg!(not(target_os = "linux"))), "{command}: {got:?}");
+    }
+}

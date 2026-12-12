@@ -1457,11 +1457,20 @@ fn handle_stream(
                 },
                 // Shutdown and restart only stop the program here; main shuts down
                 // or restarts once every thread has stopped and all reads are saved.
-                requests::Request::Shutdown => {
-                    exit::begin(&control, &keepalive, exit::ExitAction::Shutdown, *control_port);
-                },
-                requests::Request::Restart => {
-                    exit::begin(&control, &keepalive, exit::ExitAction::Restart, *control_port);
+                // Refused where they can't be done. Before, portal stopped anyway, so on Windows
+                // a restart left it stopped.
+                requests::Request::Shutdown | requests::Request::Restart => {
+                    let (action, name) = match cmd {
+                        requests::Request::Shutdown => (exit::ExitAction::Shutdown, "shutting down"),
+                        _ => (exit::ExitAction::Restart, "restarting"),
+                    };
+                    match exit::check(action, std::env::consts::OS, None) {
+                        Ok(()) => exit::begin(&control, &keepalive, action, *control_port),
+                        Err(e) => {
+                            println!("error {name}: {e}");
+                            no_error = write_error(&client, errors::Errors::ServerError { message: format!("error {name}: {e}") })
+                        }
+                    }
                 },
                 requests::Request::ApiList => {
                     if let Ok(sq) = sqlite.lock() {
