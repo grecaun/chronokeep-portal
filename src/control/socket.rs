@@ -475,8 +475,9 @@ pub fn control_loop(
     // Tell any client whose thread didn't stop in time, then give their writer threads a moment to
     // send that before the connections close.
     let clients = client::connected(&control_sockets);
+    let time = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S").to_string();
     for (_, sock) in &clients {
-        _ = write_notification(sock, &APINotification::ShuttingDown, &format!("now"));
+        _ = write_notification(sock, &APINotification::ShuttingDown, &time);
         _ = write_disconnect(sock);
         sock.end();
     }
@@ -1328,6 +1329,7 @@ fn handle_stream(
                 requests::Request::SettingsSet { settings } => {
                     if let Ok(mut control) = control.lock() {
                         let old_volume = control.volume;
+                        let old_interval = control.upload_interval;
                         let old_play_sound = control.play_sound;
                         let old_voice = control.sound_board.get_voice();
                         let mut custom_error = false;
@@ -1429,6 +1431,11 @@ fn handle_stream(
                                 // so errors here shouldn't close our connection
                                 _ = write_settings(&sock, &settings);
                             }
+                        }
+                        if old_interval != control.upload_interval {
+                            // Used now. Before, a shorter interval was only used once the old,
+                            // longer one had finished.
+                            uploader.wake();
                         }
                         if custom_error && control.play_sound {
                             sound.notify_custom(SoundType::CustomNotAvailable);

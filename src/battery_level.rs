@@ -18,7 +18,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Works out the battery percentage from the battery's voltage.
 
-use std::{collections::VecDeque, time::{Duration, Instant}};
+use std::{collections::VecDeque, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
 
 /// How many readings (about 5 seconds' worth) are averaged for the reported voltage and to
 /// tell whether the battery is charging.
@@ -104,6 +104,23 @@ impl Estimator {
         let average = self.long.iter().map(|(_, v)| v).sum::<usize>() / self.long.len();
         Level { percent: percent(average), voltage }
     }
+}
+
+/// Calls `connect` (with the attempt number, from 1) until it returns something, up to
+/// `attempts` times and `wait` apart. None if it never did, or portal is stopping.
+pub fn keep_trying<T>(attempts: u32, wait: Duration, keepalive: &Arc<Mutex<bool>>, mut connect: impl FnMut(u32) -> Option<T>) -> Option<T> {
+    for attempt in 1..=attempts {
+        if keepalive.lock().map(|ka| !*ka).unwrap_or(true) {
+            return None;
+        }
+        if let Some(connected) = connect(attempt) {
+            return Some(connected);
+        }
+        if attempt < attempts {
+            thread::sleep(wait);
+        }
+    }
+    None
 }
 
 /// A warning is sent again only once the battery has come back this many percent above

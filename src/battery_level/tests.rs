@@ -124,3 +124,22 @@ fn warns_again_after_recovering_or_charging() {
     // Charging, then unplugged while still low.
     assert_eq!(alerts_for(&[25, CHARGING_PERCENT, 25]), [(25, Alert::Low), (25, Alert::Low)]);
 }
+
+#[test]
+fn a_sensor_that_is_not_ready_is_tried_again() {
+    let keepalive = Arc::new(Mutex::new(true));
+    let wait = Duration::from_millis(1);
+    assert_eq!(keep_trying(5, wait, &keepalive, |attempt| (attempt == 3).then_some(attempt)), Some(3));
+    // One that's never there is given up on.
+    let mut tries = 0;
+    assert_eq!(keep_trying(5, wait, &keepalive, |_| { tries += 1; None::<u32> }), None);
+    assert_eq!(tries, 5);
+    // Portal stopping ends it.
+    let mut tries = 0;
+    assert_eq!(keep_trying(5, wait, &keepalive, |attempt| {
+        tries += 1;
+        *keepalive.lock().unwrap() = attempt < 2;
+        None::<u32>
+    }), None);
+    assert_eq!(tries, 2);
+}

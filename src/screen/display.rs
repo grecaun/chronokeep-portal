@@ -455,6 +455,8 @@ impl CharacterDisplay {
                                                         if let Err(e) = sq.set_setting(&Setting::new(SETTING_UPLOAD_INTERVAL.to_string(), control.upload_interval.to_string())) {
                                                             println!("Error saving setting: {e}");
                                                         }
+                                                        // Used now, not once the old interval finishes.
+                                                        self.uploader.wake();
                                                     }
                                                 }
                                             }

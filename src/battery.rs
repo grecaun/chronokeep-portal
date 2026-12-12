@@ -24,9 +24,12 @@ use ina219::SyncIna219;
 use rppal::i2c::I2c;
 use chrono::{DateTime, Local};
 
-use crate::{battery_level::{Alert, Alerts, Estimator, Level}, control::{Control, socket::notifications::APINotification}, sqlite, notifier};
+use crate::{battery_level::{keep_trying, Alert, Alerts, Estimator, Level}, control::{Control, socket::notifications::APINotification}, sqlite, notifier};
 
 pub const BATT_SLEEP_MILLISEC: u64 = 300;
+/// How many times, and how far apart, to try to connect to the battery sensor.
+const CONNECT_ATTEMPTS: u32 = 60;
+const CONNECT_WAIT: Duration = Duration::from_secs(1);
 
 pub struct Checker {
     keepalive: Arc<Mutex<bool>>,
@@ -59,54 +62,51 @@ impl Checker {
 
     pub fn run(&mut self) {
         println!("Starting battery checker thread.");
-        if let Ok(device) = I2c::with_bus(1) {
-            println!("I2C initialized.");
-            if let Ok(mut ina) = SyncIna219::new(device, Address::from_byte(0x40).unwrap()) {
-                println!("ina219 initiailized.");
-                if let Ok(config) = ina.configuration() {
-                    println!("Configuration pulled.");
-                    if let Some(time) = config.conversion_time_us() {
-                        println!("Conversion time gathered.");
-                        let conversion_time = Duration::from_micros(time as u64);
-                        thread::sleep(conversion_time);
-                        println!("Getting measurement.");
-                        if let Ok(Some(_)) = ina.next_measurement() {
-                            if let Ok(voltage) = ina.bus_voltage() {
-                                self.set_percentage(voltage.voltage_mv());
-                            } else {
-                                println!("Error checking voltage on startup.");
-                            }
-                        } else {
-                            println!("Error checking for measurement on startup.");
-                        }
-                        
-                        loop {
-                            thread::sleep(conversion_time);
-                            if let Ok(Some(_)) = ina.next_measurement() {
-                                if let Ok(voltage) = ina.bus_voltage() {
-                                    self.set_percentage(voltage.voltage_mv());
-                                } else {
-                                    println!("Error checking voltage.");
-                                }
-                            }
-                            thread::sleep(Duration::from_millis(BATT_SLEEP_MILLISEC));
-                            if let Ok(keepalive) = self.keepalive.lock() {
-                                if *keepalive == false {
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        println!("Error getting conversion time for ina219 device.");
+        // Tried for a while, as the i2c bus may not be ready this soon after the computer
+        // starts. Before, it was only tried once, so a sensor that wasn't ready meant no
+        // battery level or battery warnings until portal was started again.
+        let keepalive = self.keepalive.clone();
+        let sensor = keep_trying(CONNECT_ATTEMPTS, CONNECT_WAIT, &keepalive, |attempt| {
+            let result = I2c::with_bus(1)
+                .map_err(|e| format!("error initializing i2c: {e}"))
+                .and_then(|device| SyncIna219::new(device, Address::from_byte(0x40).unwrap())
+                    .map_err(|_| String::from("error connecting to the device")))
+                .and_then(|mut ina| match ina.configuration().map(|c| c.conversion_time_us()) {
+                    Ok(Some(time)) => Ok((ina, Duration::from_micros(time as u64))),
+                    Ok(None) => Err(String::from("the device isn't measuring")),
+                    Err(_) => Err(String::from("error getting its configuration")),
+                });
+            match result {
+                Ok(sensor) => Some(sensor),
+                Err(e) => {
+                    // Once, so a portal without a sensor doesn't fill the log.
+                    if attempt == 1 {
+                        println!("Unable to use the ina219 battery sensor, trying again: {e}");
                     }
-                } else {
-                    println!("Error setting configuration for ina219 device.");
+                    None
                 }
-            } else {
-                println!("Error connecting to ina219 device.")
             }
-        } else {
-            println!("Error initializing i2c for ina219 device.")
+        });
+        let Some((mut ina, conversion_time)) = sensor else {
+            println!("No battery sensor, not watching the battery.");
+            return;
+        };
+        println!("ina219 initialized.");
+        loop {
+            thread::sleep(conversion_time);
+            if let Ok(Some(_)) = ina.next_measurement() {
+                if let Ok(voltage) = ina.bus_voltage() {
+                    self.set_percentage(voltage.voltage_mv());
+                } else {
+                    println!("Error checking voltage.");
+                }
+            }
+            thread::sleep(Duration::from_millis(BATT_SLEEP_MILLISEC));
+            if let Ok(keepalive) = self.keepalive.lock() {
+                if *keepalive == false {
+                    break;
+                }
+            }
         }
     }
 

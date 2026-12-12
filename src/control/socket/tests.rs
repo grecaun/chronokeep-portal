@@ -30,6 +30,7 @@ mod clients;
 mod upload_reads;
 mod api_save;
 mod readers;
+mod settings;
 
 /// Splits a buffer into messages the same way `handle_stream` does.
 fn split(buffer: &str) -> Vec<String> {
@@ -55,6 +56,19 @@ fn parse_all(buffer: &str) -> Vec<Request> {
 /// Runs one client's connection on a new test database at `path`: it sends `input` and
 /// hangs up. Returns every line portal sent it.
 fn serve(path: &str, keepalive: bool, readers: Arc<Mutex<Vec<crate::reader::Reader>>>, input: &str) -> Vec<String> {
+    let got = serve_with(path, keepalive, readers, input, |_, _, _| {});
+    _ = std::fs::remove_file(path);
+    got
+}
+
+/// `serve`, with `prepare` called before the client is. The caller removes the database.
+fn serve_with(
+    path: &str,
+    keepalive: bool,
+    readers: Arc<Mutex<Vec<crate::reader::Reader>>>,
+    input: &str,
+    prepare: impl FnOnce(&Arc<Mutex<crate::control::Control>>, &Arc<Mutex<crate::database::sqlite::SQLite>>, &Arc<crate::remote::uploader::Uploader>),
+) -> Vec<String> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use crate::control::{client::{Client, ControlSockets}, socket::{handle_stream, MAX_CONNECTED}, sound::Sounds, Control};
@@ -74,6 +88,8 @@ fn serve(path: &str, keepalive: bool, readers: Arc<Mutex<Vec<crate::reader::Read
     sockets.lock().unwrap()[0] = Some(client.clone());
     let keepalive = Arc::new(Mutex::new(keepalive));
     let info = Arc::new(Mutex::new(UploadInfo::new(Status::Unknown, 0, 0)));
+    let uploader = Arc::new(Uploader::new(keepalive.clone(), sqlite.clone(), sockets.clone(), control.clone(), info));
+    prepare(&control, &sqlite, &uploader);
     handle_stream(
         0,
         stream,
@@ -86,15 +102,12 @@ fn serve(path: &str, keepalive: bool, readers: Arc<Mutex<Vec<crate::reader::Read
         Arc::new(Mutex::new([false; MAX_CONNECTED])),
         sockets.clone(),
         sqlite.clone(),
-        Arc::new(Uploader::new(keepalive.clone(), sqlite.clone(), sockets.clone(), control.clone(), info)),
+        uploader,
         Arc::new(Mutex::new(crate::reader::auto_connect::State::Finished)),
         Arc::new(crate::processor::ReadSaver::new(sqlite.clone())),
         Sounds::new(control.clone(), keepalive.clone()).get_notifier(),
         crate::notifier::Notifier::new(keepalive, control),
     );
     assert!(sockets.lock().unwrap()[0].is_none(), "slot freed");
-    let got = BufReader::new(app).lines().map_while(|l| l.ok()).collect();
-    drop(sqlite);
-    _ = std::fs::remove_file(path);
-    got
+    BufReader::new(app).lines().map_while(|l| l.ok()).collect()
 }
