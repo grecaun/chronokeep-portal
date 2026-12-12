@@ -141,3 +141,34 @@ fn chronokeep_remote_always_gets_its_own_address() {
     drop(sq);
     _ = fs::remove_file(path);
 }
+
+#[test]
+fn adding_an_api_again_updates_the_one_already_saved() {
+    // Before, it was replaced: one that was turned off came back on, and every read it
+    // had already been sent was sent again.
+    let path = "./test_api_save_again.sqlite";
+    let mut sq = setup_tests(path);
+    let kind = String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF);
+    let id = sq.save_api(&Api::new(0, String::from("a"), kind.clone(), String::from("key"),
+        String::from("http://10.0.0.2:8181/"), false, true, String::from("Finish"))).unwrap();
+    sq.save_reads(&crate::remote::remote_util::tests::reads(3)).unwrap();
+    let reads = sq.get_all_reads().unwrap();
+    sq.mark_reads_uploaded_to(id, &reads).unwrap();
+    // Added as new, without the "/" the address is saved with.
+    let again = Api::from_save(-1, String::from("b"), kind.clone(), String::from("key"),
+        String::from("http://10.0.0.2:8181"), None, None, None);
+    assert_eq!(save_one_api(&mut sq, again).unwrap(), id);
+    let apis = sq.get_apis().unwrap();
+    assert_eq!(apis.len(), 1);
+    assert_eq!(apis[0].nickname(), "b");
+    assert!(!apis[0].enabled(), "still turned off");
+    assert_eq!(apis[0].device_name(), "Finish");
+    assert!(sq.get_reads_not_uploaded_to(id, 10).unwrap().is_empty(), "nothing to send again");
+    // Another key is another API.
+    let other = Api::from_save(-1, String::from("c"), kind, String::from("other-key"),
+        String::from("http://10.0.0.2:8181/"), None, None, None);
+    assert_ne!(save_one_api(&mut sq, other).unwrap(), id);
+    assert_eq!(sq.get_apis().unwrap().len(), 2);
+    drop(sq);
+    _ = fs::remove_file(path);
+}

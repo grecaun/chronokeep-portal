@@ -485,3 +485,39 @@ fn a_stop_cancels_a_start_waiting_for_the_last_run() {
     drop(sqlite);
     _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn errors_are_cleared_once_the_failing_api_is_turned_off() {
+    // Before, they stayed until another API uploaded something, so the screen went on
+    // showing an upload error with nothing failing.
+    let path = "./test_uploader_errors_cleared.sqlite";
+    let (url, _) = fake_remote(Mode::Status500);
+    let (up, sqlite) = uploader_with(path, |sq| {
+        sq.save_api(&remote(0, "a", &url, true)).unwrap();
+        sq.save_reads(&test_reads(5)).unwrap();
+    });
+    let run = start(&up);
+    let wait_for_errors = |wanted: bool| {
+        let begin = Instant::now();
+        while (up.info.lock().unwrap().errors > 0) != wanted {
+            assert!(begin.elapsed() < Duration::from_secs(5), "errors stuck at {}", up.info.lock().unwrap().errors);
+            up.wake();
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_errors(true);
+    {
+        let mut sq = sqlite.lock().unwrap();
+        let mut api = sq.get_apis().unwrap().remove(0);
+        api.set_enabled(false);
+        sq.save_api(&api).unwrap();
+    }
+    wait_for_errors(false);
+    assert_eq!(up.status(), Status::Running);
+    assert!(up.info.lock().unwrap().total_errors > 0, "the total is kept");
+    up.stop();
+    run.recv_timeout(Duration::from_secs(10)).expect("stopped");
+    drop(up);
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
+}

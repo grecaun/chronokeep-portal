@@ -237,14 +237,15 @@ pub fn connect(
                             break;
                         };
                     }
+                    // Taken before anything that can change it, so the check at the end sees every change.
+                    let mut starting_status = ReaderStatus::Unknown;
+                    if let Ok(stat) = t_reader_status.lock()  {
+                        starting_status = stat.clone();
+                    }
                     if awaiting_connection && connected_at.elapsed() >= Duration::from_millis(CONNECTION_EVENT_WAIT_MILLISECONDS) {
                         awaiting_connection = false;
                         println!("No connection event from reader {t_reader_name}. Starting the connection process anyway.");
                         start_sequence(&t_reader_status, &mut t_stream, &msg_id, &mut expected_id);
-                    }
-                    let mut starting_status = ReaderStatus::Unknown;
-                    if let Ok(stat) = t_reader_status.lock()  {
-                        starting_status = stat.clone();
                     }
                     match read(&mut t_stream, buf, &mut pending) {
                         Ok(data) => {

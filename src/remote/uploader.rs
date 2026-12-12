@@ -333,6 +333,7 @@ impl Uploader {
                     }
                 }
                 if to_upload.is_empty() {
+                    failures.remove(&api.id());
                     continue;
                 }
                 let full_pass = to_upload.len() >= MAX_READS_PER_PASS;
@@ -360,6 +361,13 @@ impl Uploader {
                     more_waiting |= full_pass && !outcome.stopped && recorded;
                 }
                 self.update_control_socks(failures.values().sum());
+            }
+            // A failing API that's turned off, removed or has nothing left to be sent isn't
+            // failing any more. Before, its errors stayed until another API was sent reads, so
+            // the screen went on showing an upload error.
+            let errors: usize = failures.values().sum();
+            if self.info.lock().map(|i| i.errors != errors).unwrap_or(false) {
+                self.update_control_socks(errors);
             }
             if more_waiting {
                 // Carry on straight away with the rest.

@@ -2165,15 +2165,22 @@ pub(crate) fn api_uri(kind: &str, uri: &str) -> String {
 }
 
 /// Saves an API sent by a client. Anything the client left out stays as it was saved.
+/// One added as new with the address and key of an API already saved updates that one.
+/// Before, the database replaced it, so it was turned back on if it had been turned off,
+/// and every read was sent to it again.
 pub(crate) fn save_one_api(sq: &mut sqlite::SQLite, api: Api) -> Result<i64, crate::database::DBError> {
-    let saved = if api.id() > 0 { sq.get_apis()?.into_iter().find(|s| s.id() == api.id()) } else { None };
-    let api = api.fill_unset(saved.as_ref());
+    let uri = api_uri(api.kind(), api.uri());
+    let apis = sq.get_apis()?;
+    let saved = apis.iter().find(|s| api.id() > 0 && s.id() == api.id())
+        .or_else(|| apis.iter().find(|s| s.uri() == uri && s.token() == api.token()));
+    let id = saved.map(|s| s.id()).unwrap_or(0);
+    let api = api.fill_unset(saved);
     sq.save_api(&api::Api::new(
-        api.id(),
+        id,
         String::from(api.nickname()),
         String::from(api.kind()),
         String::from(api.token()),
-        api_uri(api.kind(), api.uri()),
+        uri,
         api.enabled(),
         api.heartbeat(),
         String::from(api.device_name()),
