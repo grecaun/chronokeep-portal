@@ -661,8 +661,8 @@ function renderReaders() {
         el("button", { class: "link danger", onclick: () => removeReader(r) }, "Remove")),
     ));
   }
-  const anyConnected = state.readers.some((r) => r.connected === true);
-  $("stop-all").disabled = !anyConnected;
+  // Also stops a reader that's connecting or waiting to reconnect, which shows as not connected.
+  $("stop-all").disabled = state.readers.length === 0;
   $("start-all").disabled = state.readers.length === 0 || state.readers.every((r) => r.connected === true);
   renderReadsFilter();
 }
@@ -806,8 +806,26 @@ function fillSettings() {
   form.ntfy_user.value = v[S.ntfy_user] ?? "";
   form.ntfy_pass.value = v[S.ntfy_pass] ?? "";
   syncNtfyFields();
+  filled = formValues();
   setDirty(false);
 }
+
+// The settings as the form has them now, the way they're sent to the portal.
+function formValues() {
+  return {
+    name: form.name.value.trim(), chip_type: form.chip_type.value,
+    read_window: String(Math.round(Number(form.read_window.value) * 10)),
+    play_sound: String(form.play_sound.checked),
+    volume: String(Number(form.volume.value) / 10), voice: form.voice.value,
+    beep_ignore: String(clampNum(form.beep_ignore.value, 0, 600, 60)),
+    upload_interval: String(clampNum(form.upload_interval.value, 1, 180, 5)),
+    enable_ntfy: String(form.enable_ntfy.checked), ntfy_url: form.ntfy_url.value.trim(),
+    ntfy_topic: form.ntfy_topic.value.trim(), ntfy_user: form.ntfy_user.value.trim(), ntfy_pass: form.ntfy_pass.value.trim(),
+    screen_type: form.screen_type.value,
+  };
+}
+// What the form was last filled in with, to tell which settings were changed on this page.
+let filled = formValues();
 
 function setDirty(d) {
   state.dirty = d;
@@ -854,24 +872,22 @@ $("settings-save").addEventListener("click", async () => {
   if (!form.reportValidity()) return;
   const rw = Math.round(Number(form.read_window.value) * 10);
   if (!(rw >= 1 && rw <= 255)) return toast("Read window must be between 0.1 and 25.5 seconds", "error");
-  const values = {
-    name: form.name.value.trim(), chip_type: form.chip_type.value, read_window: String(rw),
-    play_sound: String(form.play_sound.checked),
-    volume: String(Number(form.volume.value) / 10), voice: form.voice.value,
-    beep_ignore: String(clampNum(form.beep_ignore.value, 0, 600, 60)),
-    upload_interval: String(clampNum(form.upload_interval.value, 1, 180, 5)),
-    enable_ntfy: String(form.enable_ntfy.checked), ntfy_url: form.ntfy_url.value.trim(),
-    ntfy_topic: form.ntfy_topic.value.trim(), ntfy_user: form.ntfy_user.value.trim(), ntfy_pass: form.ntfy_pass.value.trim(),
-  };
+  // Only what was changed here is sent. Sending everything put back any setting changed
+  // somewhere else (Chronokeep desktop, the screen) since this form was filled in.
+  const values = Object.fromEntries(Object.entries(formValues()).filter(([k, value]) => value !== filled[k]));
   // Character screens only work on Linux, so the screen type is only sent there.
-  if (state.isLinux) values.screen_type = form.screen_type.value;
+  if (!state.isLinux) delete values.screen_type;
+  if (Object.keys(values).length === 0) {
+    fillSettings();
+    return toast("No settings were changed");
+  }
   const settings = Object.entries(values).map(([k, value]) => ({ name: S[k], value }));
   $("settings-save").disabled = true;
   const reply = await send({ command: "settings_set", settings });
   if (reply) {
     setDirty(false);
     if (reply.settings) applySettings(reply.settings);
-    if (state.settings[S.voice] && values.voice !== state.settings[S.voice]) {
+    if (values.voice && state.settings[S.voice] && values.voice !== state.settings[S.voice]) {
       toast("Settings saved, but the custom voice isn't available on this portal", "warn");
     } else {
       toast("Settings saved");
