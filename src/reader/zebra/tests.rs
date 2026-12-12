@@ -990,3 +990,15 @@ fn a_reader_is_listened_to_while_portal_connects_to_others() {
     _ = reader.disconnect();
     assert!(finishes(&handle));
 }
+
+#[test]
+fn addresses_with_leading_zeros_can_be_connected_to() {
+    let ip = |a: &str| super::parse_ip_address(a).map(|ip| ip.to_string());
+    assert_eq!(ip("192.168.1.50").as_deref(), Some("192.168.1.50"));
+    assert_eq!(ip("192.168.001.050").as_deref(), Some("192.168.1.50"));
+    assert_eq!(ip(" 010.0.0.08 ").as_deref(), Some("10.0.0.8"));
+    assert_eq!(ip("fe80::1").as_deref(), Some("fe80::1"));
+    for bad in ["", "reader", "10.0.0", "10.0.0.1.2", "10.0.0.256", "10.0.0.+1", "10..0.1"] {
+        assert_eq!(ip(bad), None, "{bad:?}");
+    }
+}

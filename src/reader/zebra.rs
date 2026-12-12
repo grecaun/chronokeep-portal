@@ -120,6 +120,20 @@ fn set_status(status: &Arc<Mutex<ReaderStatus>>, new_status: ReaderStatus) {
     }
 }
 
+/// Reads a reader's address. Zeros at the start of a number are allowed, as in
+/// 192.168.001.050, and count as decimal: the web page takes addresses written that way,
+/// but Rust's own parsing doesn't, so before, a reader saved with one could never connect.
+pub(crate) fn parse_ip_address(address: &str) -> Option<IpAddr> {
+    let address = address.trim();
+    if let Ok(ip) = IpAddr::from_str(address) {
+        return Some(ip);
+    }
+    let parts: Vec<u8> = address.split('.')
+        .map(|p| if p.bytes().all(|b| b.is_ascii_digit()) { p.parse().ok() } else { None })
+        .collect::<Option<_>>()?;
+    <[u8; 4]>::try_from(parts).ok().map(IpAddr::from)
+}
+
 pub fn connect(
     reader: &mut super::Reader,
     sqlite: &Arc<Mutex<sqlite::SQLite>>,
@@ -129,12 +143,9 @@ pub fn connect(
     reconnector: Option<Reconnector>,
     notifier: notifier::Notifier,
 ) -> Result<JoinHandle<()>, &'static str> {
-    let ip_addr = match IpAddr::from_str(&reader.ip_address) {
-        Ok(addr) => addr,
-        Err(e) => {
-            println!("Error parsing ip address. {e}");
-            return Err("error parsing reader ip address")
-        }
+    let Some(ip_addr) = parse_ip_address(&reader.ip_address) else {
+        println!("Error parsing ip address {}.", reader.ip_address);
+        return Err("error parsing reader ip address")
     };
     let res = TcpStream::connect_timeout(&SocketAddr::new(ip_addr, reader.port), Duration::from_millis(CONNECT_TIMEOUT_MILLISECONDS));
     match res {
