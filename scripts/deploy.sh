@@ -14,6 +14,9 @@ echo deb [arch=armhf,arm64] http://ports.ubuntu.com/ jammy-updates universe | su
 echo deb [arch=armhf,arm64] http://ports.ubuntu.com/ jammy multiverse | sudo tee -a /etc/apt/sources.list.d/arm-cross-compile-sources.list
 echo deb [arch=armhf,arm64] http://ports.ubuntu.com/ jammy-updates multiverse | sudo tee -a /etc/apt/sources.list.d/arm-cross-compile-sources.list
 echo deb [arch=armhf,arm64] http://ports.ubuntu.com/ jammy-backports main restricted universe multiverse | sudo tee -a /etc/apt/sources.list.d/arm-cross-compile-sources.list
+# Needed as well as amd64's below. A library has to be the same version for every architecture, and a
+# security update can be out here before it's in jammy-updates.
+echo deb [arch=armhf,arm64] http://ports.ubuntu.com/ jammy-security main restricted universe multiverse | sudo tee -a /etc/apt/sources.list.d/arm-cross-compile-sources.list
 echo deb [arch=amd64] http://archive.ubuntu.com/ubuntu jammy main restricted universe multiverse | sudo tee /etc/apt/sources.list
 echo deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy-updates main restricted universe multiverse | sudo tee -a /etc/apt/sources.list
 echo deb [arch=amd64] http://security.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse | sudo tee -a /etc/apt/sources.list
@@ -23,7 +26,13 @@ sudo apt upgrade -y
 echo "---------------------------------------------------------------------------------"
 echo Installing required apt packages.
 echo "---------------------------------------------------------------------------------"
-sudo apt install curl gcc pkg-config libasound2-dev git gcc-arm-linux-gnueabihf libasound2-dev:armhf libasound2-dev:arm64 gcc-aarch64-linux-gnu -y 
+sudo apt install curl gcc pkg-config libasound2-dev git gcc-arm-linux-gnueabihf libasound2-dev:armhf libasound2-dev:arm64 gcc-aarch64-linux-gnu -y
+if [ $? -ne 0 ]; then
+    echo "---------------------------------------------------------------------------------"
+    echo Unable to install the required apt packages.
+    echo "---------------------------------------------------------------------------------"
+    exit 1
+fi;
 echo "---------------------------------------------------------------------------------"
 echo Installing rust.
 echo "---------------------------------------------------------------------------------"
