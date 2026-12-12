@@ -86,6 +86,12 @@ impl Reconnector {
         self.count = 1;
     }
 
+    /// True while trying to get a lost connection back, from the first attempt until the reader
+    /// is reading again. Everyone has been told it was lost by then.
+    pub fn retrying(&self) -> bool {
+        self.count > 1
+    }
+
     /// Tries to connect to the reader again, up to RECONNECT_ATTEMPTS times, until
     /// it's reading. The readers list is locked only while connecting, never while
     /// waiting, so everything else that uses it keeps working.

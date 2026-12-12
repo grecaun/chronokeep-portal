@@ -38,3 +38,22 @@ fn manual_upload_request_fields_are_optional() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn keys_and_passwords_are_kept_out_of_the_log() {
+    for message in [
+        r#"{"command":"api_save","id":1,"name":"Home","token":"s3cret"}"#,
+        r#"{"command":"api_save_all","list":[{"id":1,"token":"s3cret"},{"id":2,"token":"s3cret"}]}"#,
+        r#"{"command":"settings_set","settings":[{"name":"SETTING_NTFY_PASS","value":"s3cret"}]}"#,
+        // Cut short, so it can't be read.
+        r#"{"command":"api_save","token":"s3cret"#,
+        r#"{"command":"settings_set","settings":[{"name":"SETTING_NTFY_PASS","value":"s3cret"#,
+    ] {
+        let logged = super::for_log(message);
+        assert!(!logged.contains("s3cret"), "{logged}");
+    }
+    // Everything else still shows.
+    let logged = super::for_log(r#"{"command":"settings_set","settings":[{"name":"SETTING_VOLUME","value":"0.5"}]}"#);
+    assert!(logged.contains("settings_set") && logged.contains("0.5"), "{logged}");
+    assert!(super::for_log("nonsense").contains("nonsense"));
+}

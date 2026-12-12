@@ -130,6 +130,12 @@ impl SoundNotifier {
         self.wake.notify_all();
     }
 
+    /// How many times the disconnected sound is waiting to be played.
+    #[cfg(test)]
+    pub fn disconnected_sounds(&self) -> usize {
+        self.pending.lock().unwrap().sounds.iter().filter(|s| matches!(s, SoundType::Disconnected)).count()
+    }
+
     /// Waits until there's something to play and takes it (no polling).
     fn take(&self) -> Option<Pending> {
         let guard = self.pending.lock().ok()?;

@@ -124,6 +124,12 @@ impl Notifier {
         drop(waiting);
     }
 
+    /// How many notifications are waiting to be sent.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.notifications.lock().unwrap().len()
+    }
+
     /// Tells everyone about something on the portal itself, like a low battery or high
     /// temperature: every client connected to the control socket, and, while auto upload is
     /// on, every Chronokeep Remote API.

@@ -59,6 +59,8 @@ pub const ROSPEC_ID: u32 = 100;
 /// A tag that arrives this much later than the reader saw it (microseconds) was
 /// held by the reader while portal was disconnected.
 pub const HELD_READ_THRESHOLD_MICROSECONDS: u128 = 2_000_000;
+/// How long after connecting tags held by the reader can still be arriving.
+const HELD_READS_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct ReadData {
@@ -150,7 +152,9 @@ pub fn connect(
     let res = TcpStream::connect_timeout(&SocketAddr::new(ip_addr, reader.port), Duration::from_millis(CONNECT_TIMEOUT_MILLISECONDS));
     match res {
         Err(_) => {
-            sound.notify_custom(SoundType::Disconnected);
+            if !is_retrying(&reconnector) {
+                sound.notify_custom(SoundType::Disconnected);
+            }
             return Err("unable to connect")
         },
         Ok(tcp_stream) => {
@@ -227,6 +231,10 @@ pub fn connect(
                 let mut attempt: u16 = 0;
                 // Id of the request the current connect step is waiting on.
                 let mut expected_id: Option<u32> = None;
+                // The reader goes on reading while the connection is lost, and keeps one read of each
+                // chip it sees. Before, portal had it throw them away on reconnecting, so every chip
+                // that went past only during the outage was lost.
+                let keep_held = is_retrying(&t_reconnector);
                 let mut awaiting_connection = true;
                 let connected_at = Instant::now();
                 let box_numbering = env::var(ZEBRA_SHIFT).map(|v| !v.is_empty()).unwrap_or(false);
@@ -308,7 +316,7 @@ pub fn connect(
                             // process any status messages
                             for (msg_kind, id, success) in data.status_messages {
                                 if let Ok(mut stat) = t_reader_status.lock() {
-                                    on_response(&mut stat, msg_kind, id, success, &mut attempt, &mut expected_id, &mut t_stream, &msg_id);
+                                    on_response(&mut stat, msg_kind, id, success, &mut attempt, &mut expected_id, &mut t_stream, &msg_id, keep_held);
                                 }
                             }
                             if let Ok(mut retries) = t_reader_status_retries.lock() {
@@ -328,10 +336,11 @@ pub fn connect(
                                         tag.antenna = box_antenna_id(tag.antenna);
                                     }
                                 }
-                                // Tags arriving before reading has started were held by the reader.
+                                // Tags arriving before reading has started were held by the reader, as
+                                // are any still coming just after, when it held a lot of them.
                                 if let Some(offset) = clock_offset {
                                     let connecting = t_reader_status.lock().map(|s| *s != ReaderStatus::Connected).unwrap_or(false);
-                                    if connecting {
+                                    if connecting || connected_at.elapsed() < HELD_READS_WAIT {
                                         parse::restamp_held_reads(&mut tags, offset, HELD_READ_THRESHOLD_MICROSECONDS);
                                     }
                                 }
@@ -381,15 +390,13 @@ pub fn connect(
                             }
                             if closed {
                                 reconnect = may_reconnect(&t_reader_status);
-                                let date_time: DateTime<Local> = SystemTime::now().into();
-                                notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+                                notify_lost(&notifier, &t_reconnector);
                                 break;
                             }
                             if keepalive_lost(last_keepalive, Instant::now()) {
                                 println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
                                 reconnect = may_reconnect(&t_reader_status);
-                                let date_time: DateTime<Local> = SystemTime::now().into();
-                                notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+                                notify_lost(&notifier, &t_reconnector);
                                 break;
                             }
                         },
@@ -398,8 +405,7 @@ pub fn connect(
                                 ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::InvalidData => {
                                     println!("connection to reader {t_reader_name} lost: {e}");
                                     reconnect = may_reconnect(&t_reader_status);
-                                    let date_time: DateTime<Local> = SystemTime::now().into();
-                                    notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+                                    notify_lost(&notifier, &t_reconnector);
                                     break;
                                 }
                                 // TimedOut == Windows, WouldBlock == Linux
@@ -424,8 +430,7 @@ pub fn connect(
                                     if keepalive_lost(last_keepalive, Instant::now()) {
                                         println!("no keep alive message received in the last {KEEPALIVE_TIMEOUT_SECONDS} seconds");
                                         reconnect = may_reconnect(&t_reader_status);
-                                        let date_time: DateTime<Local> = SystemTime::now().into();
-                                        notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
+                                        notify_lost(&notifier, &t_reconnector);
                                         break;
                                     }
                                 },
@@ -521,7 +526,10 @@ pub fn connect(
                 }
                 // Before reconnecting, which can take minutes: it used to play afterwards, so
                 // "disconnected" was heard once the reader was already back.
-                sound.notify_custom(SoundType::Disconnected);
+                // Only when the connection is first lost, not again after each failed attempt.
+                if !(reconnect && is_retrying(&t_reconnector)) {
+                    sound.notify_custom(SoundType::Disconnected);
+                }
                 if reconnect == true {
                     if let Some(rec) = t_reconnector {
                         rec.run();
@@ -532,6 +540,22 @@ pub fn connect(
             Ok(output)
         },
     }
+}
+
+/// True if this connection is an attempt to get back one that was lost.
+fn is_retrying(reconnector: &Option<Reconnector>) -> bool {
+    reconnector.as_ref().is_some_and(|r| r.retrying())
+}
+
+/// Sends the notification that the reader's connection was lost, once per outage. Before, a
+/// reader that answered but turned portal away (one still holding the old connection, say) set
+/// off another with every attempt, about one a second.
+fn notify_lost(notifier: &notifier::Notifier, reconnector: &Option<Reconnector>) {
+    if is_retrying(reconnector) {
+        return;
+    }
+    let date_time: DateTime<Local> = SystemTime::now().into();
+    notifier.send_notification(notifier::Notification::StopReading, format!("{}", date_time.format("%Y/%m/%d %T")));
 }
 
 /// Takes the next message id.
@@ -577,9 +601,11 @@ fn expected_response(status: &ReaderStatus) -> Option<u16> {
     }
 }
 
-/// The step after `status` succeeds.
-fn next_status(status: &ReaderStatus) -> ReaderStatus {
+/// The step after `status` succeeds. With `keep_held`, the reader isn't told to throw away the
+/// reads it's holding.
+fn next_status(status: &ReaderStatus, keep_held: bool) -> ReaderStatus {
     match status {
+        ReaderStatus::ConnectingKeepalive if keep_held => ReaderStatus::ConnectingSetNoFilter,
         ReaderStatus::ConnectingKeepalive => ReaderStatus::ConnectingPurgeTags,
         ReaderStatus::ConnectingPurgeTags => ReaderStatus::ConnectingSetNoFilter,
         ReaderStatus::ConnectingSetNoFilter => ReaderStatus::ConnectingSetReaderConfig,
@@ -661,8 +687,9 @@ fn advance(
     expected_id: &mut Option<u32>,
     tcp_stream: &mut TcpStream,
     msg_id: &Arc<sync::Mutex<u32>>,
+    keep_held: bool,
 ) {
-    let next = next_status(status);
+    let next = next_status(status, keep_held);
     *status = next;
     *expected_id = None;
     if *status == ReaderStatus::ConnectingDeleteAccessSpec {
@@ -705,6 +732,7 @@ fn on_response(
     expected_id: &mut Option<u32>,
     tcp_stream: &mut TcpStream,
     msg_id: &Arc<sync::Mutex<u32>>,
+    keep_held: bool,
 ) {
     let name = get_message_name(kind).unwrap_or("UNKNOWN");
     let Some(wanted) = expected_response(status) else {
@@ -764,7 +792,7 @@ fn on_response(
         }
     }
     *attempt = 0;
-    advance(status, expected_id, tcp_stream, msg_id);
+    advance(status, expected_id, tcp_stream, msg_id, keep_held);
 }
 
 pub fn stop_reader(reader: &mut super::Reader) -> Result<(), &'static str> {

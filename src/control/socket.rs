@@ -829,7 +829,7 @@ fn handle_stream(
                         requests::Request::KeepaliveAck => {},
                         requests::Request::TimeGet => {},
                         _ => {
-                            println!("Received message: {:?}", data);
+                            println!("Received message: {}", requests::for_log(&single_line));
                         }
                     }
                     data
@@ -1858,7 +1858,7 @@ fn handle_stream(
                     }
                 },
                 _ => {
-                    println!("Unknown command received - line was {:?}", single_line);
+                    println!("Unknown command received - line was {}", requests::for_log(&single_line));
                     no_error = write_error(&client, errors::Errors::UnknownCommand)
                 },
             }

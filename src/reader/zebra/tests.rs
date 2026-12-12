@@ -208,16 +208,17 @@ struct Steps {
     status: ReaderStatus,
     attempt: u16,
     expected: Option<u32>,
+    keep_held: bool,
 }
 
 impl Steps {
     fn new(status: ReaderStatus) -> Steps {
         let (portal, reader) = pair();
-        Steps { portal, reader, msg_id: Arc::new(sync::Mutex::new(1)), status, attempt: 0, expected: None }
+        Steps { portal, reader, msg_id: Arc::new(sync::Mutex::new(1)), status, attempt: 0, expected: None, keep_held: false }
     }
 
     fn respond(&mut self, kind: u16, id: u32, ok: bool) {
-        on_response(&mut self.status, kind, id, ok, &mut self.attempt, &mut self.expected, &mut self.portal, &self.msg_id);
+        on_response(&mut self.status, kind, id, ok, &mut self.attempt, &mut self.expected, &mut self.portal, &self.msg_id, self.keep_held);
     }
 }
 
@@ -251,6 +252,43 @@ fn the_connect_steps_in_order() {
     s.respond(message_types::START_ROSPEC_RESPONSE, id, true);
     assert_eq!(s.status, ReaderStatus::Connected);
     assert!(nothing_received(&mut s.reader));
+}
+
+#[test]
+fn reconnecting_keeps_the_reads_the_reader_held() {
+    // Before, they were purged, so chips seen only while the connection was lost were never saved.
+    let mut s = Steps::new(ReaderStatus::ConnectingKeepalive);
+    s.keep_held = true;
+    s.respond(message_types::SET_READER_CONFIG_RESPONSE, 0, true);
+    assert_eq!(s.status, ReaderStatus::ConnectingSetNoFilter);
+    assert_eq!(received(&mut s.reader).0, message_types::SET_READER_CONFIG);
+    assert!(nothing_received(&mut s.reader), "no purge");
+}
+
+#[test]
+fn a_reconnection_does_not_ask_the_reader_to_purge() {
+    // The whole way through: the second connection is the reconnector's.
+    let bench = Bench::new("./test_zebra_reconnect_held.sqlite");
+    let mut reader = bench.reader();
+    let readers = Arc::new(Mutex::new(Vec::new()));
+    let rec = bench.reconnector(&readers);
+    connect(&mut reader, &bench.sqlite, &bench.control, &bench.saver, bench.sound.clone(), Some(rec), bench.notifier.clone()).unwrap();
+    readers.lock().unwrap().push(reader);
+    let mut asked_to_purge = Vec::new();
+    for connection in 1..=2 {
+        wait_until("portal connected", || bench.streams.lock().unwrap().len() == connection);
+        let mut end = bench.reader_end();
+        end.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        send(&mut end, &connection_event(0));
+        let (_, id) = received(&mut end);
+        send(&mut end, &message(message_types::SET_READER_CONFIG_RESPONSE, id, &success()));
+        asked_to_purge.push(received(&mut end).0 == message_types::CUSTOM_MESSAGE);
+        if connection == 2 {
+            readers.lock().unwrap()[0].disconnect().unwrap();
+        }
+        _ = end.shutdown(Shutdown::Both);
+    }
+    assert_eq!(asked_to_purge, [true, false]);
 }
 
 #[test]
@@ -1001,4 +1039,30 @@ fn addresses_with_leading_zeros_can_be_connected_to() {
     for bad in ["", "reader", "10.0.0", "10.0.0.1.2", "10.0.0.256", "10.0.0.+1", "10..0.1"] {
         assert_eq!(ip(bad), None, "{bad:?}");
     }
+}
+
+#[test]
+fn a_lost_connection_is_announced_once_not_with_every_attempt() {
+    let bench = Bench::new("./test_zebra_announced_once.sqlite");
+    let streams = bench.streams.clone();
+    // Closes every connection as soon as it's made.
+    let closed = Arc::new(Mutex::new(0));
+    let count = closed.clone();
+    thread::spawn(move || {
+        for _ in 0..500 {
+            for s in streams.lock().unwrap().drain(..) {
+                _ = s.shutdown(Shutdown::Both);
+                *count.lock().unwrap() += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let mut reader = bench.reader();
+    let readers = Arc::new(Mutex::new(Vec::new()));
+    let rec = bench.reconnector(&readers);
+    connect(&mut reader, &bench.sqlite, &bench.control, &bench.saver, bench.sound.clone(), Some(rec), bench.notifier.clone()).unwrap();
+    readers.lock().unwrap().push(reader);
+    wait_until("it was tried again", || *closed.lock().unwrap() >= 4);
+    assert_eq!((bench.sound.disconnected_sounds(), bench.notifier.queued()), (1, 1));
+    readers.lock().unwrap()[0].disconnect().unwrap();
 }

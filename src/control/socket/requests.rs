@@ -18,7 +18,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use serde::Deserialize;
 
-use crate::{network::api, objects::setting::Setting};
+use crate::{control::SETTING_NTFY_PASS, network::api, objects::setting::Setting};
 
 use super::notifications;
 
@@ -130,6 +130,38 @@ pub enum AutoUploadQuery {
     Stop,
     Start,
     Status,
+}
+
+/// A message from a client as it goes in the log, without API keys or the ntfy password.
+/// Before, every key saved was written to the log files as it was.
+pub fn for_log(message: &str) -> String {
+    let message = message.trim();
+    match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(mut value) => {
+            hide_secrets(&mut value);
+            value.to_string()
+        },
+        // Can't tell which part of it is the secret.
+        Err(_) if message.contains("token") || message.contains(SETTING_NTFY_PASS) => format!("(unreadable, {} bytes)", message.len()),
+        Err(_) => format!("{message:?}"),
+    }
+}
+
+fn hide_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let password = map.get("name").and_then(|n| n.as_str()) == Some(SETTING_NTFY_PASS);
+            for (key, v) in map.iter_mut() {
+                if key == "token" || (password && key == "value") {
+                    *v = serde_json::Value::from("(hidden)");
+                } else {
+                    hide_secrets(v);
+                }
+            }
+        },
+        serde_json::Value::Array(list) => list.iter_mut().for_each(hide_secrets),
+        _ => {},
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ QUIT_SERVICE_NAME=portal-quit
 UPDATE_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/update.sh'
 UNINSTALL_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/uninstall.sh'
 
-VERSION=6
+VERSION=7
 
 # Downloads $1 to $2. The file is only put in place once all of it has arrived, so a server error or
 # a lost connection leaves the old one alone.
@@ -79,6 +79,16 @@ if ! [[ -e ${DEST}quit.sh ]] || [[ $FORCE_CREATE == true ]]; then
     echo "#!/bin/bash" | sudo tee ${DEST}quit.sh > /dev/null 2>&1
     echo | sudo tee -a ${DEST}quit.sh > /dev/null 2>&1
     echo "${DEST}chronokeep-portal-quit >> ${DEST}quit.log" | sudo tee -a ${DEST}quit.sh > /dev/null 2>&1
+    # systemd kills portal as soon as this script ends, so it waits (up to 30 seconds) for portal to save its
+    # reads and finish. Once portal runs something itself, it's finished and that's the restart, shutdown or
+    # update it was asked for, which would otherwise be waiting for this script.
+    sudo tee -a ${DEST}quit.sh > /dev/null 2>&1 << EOF
+for i in {1..60}; do
+    pid=\$(pgrep -o -f "^${DEST}chronokeep-portal( |\$)") || break
+    pgrep -P \$pid > /dev/null && break
+    sleep 0.5
+done
+EOF
     sudo chown $USER:root ${DEST}quit.sh
     sudo chmod +x ${DEST}quit.sh
 fi;
