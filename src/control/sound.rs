@@ -57,6 +57,13 @@ pub enum SoundType {
     Malfunction,
 }
 
+/// Whether to play the connected sound after starting every reader: at least one started and
+/// none failed. Before, it played with no readers saved at all, and didn't when one of them
+/// was already reading.
+pub(crate) fn all_started(started: usize, failed: usize) -> bool {
+    started > 0 && failed == 0
+}
+
 impl SoundNotifier {
     pub fn new() -> SoundNotifier {
         SoundNotifier {

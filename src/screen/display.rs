@@ -31,7 +31,7 @@ use crate::{reader::{self, auto_connect}, remote::uploader::Status};
 #[cfg(target_os = "linux")]
 use crate::control::exit;
 #[cfg(target_os = "linux")]
-use crate::{control::{SETTING_AUTO_REMOTE, SETTING_CHIP_TYPE, SETTING_ENABLE_NTFY, SETTING_PLAY_SOUND, SETTING_READ_WINDOW, SETTING_UPLOAD_INTERVAL, SETTING_VOICE, SETTING_VOLUME, SETTING_BEEP_IGNORE, socket::{self, CONNECTION_CHANGE_PAUSE}, sound::SoundType}, database::Database, objects::setting::Setting, reader::reconnector::Reconnector, remote::remote_util, sound_board::Voice, types};
+use crate::{control::{SETTING_AUTO_REMOTE, SETTING_CHIP_TYPE, SETTING_ENABLE_NTFY, SETTING_PLAY_SOUND, SETTING_READ_WINDOW, SETTING_UPLOAD_INTERVAL, SETTING_VOICE, SETTING_VOLUME, SETTING_BEEP_IGNORE, socket::{self, CONNECTION_CHANGE_PAUSE}, sound::{all_started, SoundType}}, database::Database, objects::setting::Setting, reader::reconnector::Reconnector, remote::remote_util, sound_board::Voice, types};
 #[cfg(target_os = "linux")]
 use crate::screen::{ButtonPress, ABOUT_MENU, DELETE_READS_MENU, DELETE_READS_MENU_TWO, MAIN_ABOUT, MAIN_MENU, MAIN_RESTART, MAIN_SETTINGS, MAIN_SHUTDOWN, MAIN_START_READING, MAIN_UPDATE, MANUAL_TIME_MENU, READING_MENU, RESTART_MENU, SCREEN_OFF, SETTINGS_MENU_AUTO_UPLOAD, SETTINGS_MENU_CHIP_TYPE, SETTINGS_MENU_DELETE_CHIP_READS, SETTINGS_MENU_ENABLE_NTFY, SETTINGS_MENU_MANUAL_UPLOAD, SETTINGS_MENU, SETTINGS_MENU_PLAY_SOUND, SETTINGS_MENU_READ_WINDOW, SETTINGS_MENU_SET_TIME_MANUAL, SETTINGS_MENU_SET_TIME_WEB, SETTINGS_MENU_UPLOAD_INTERVAL, SETTINGS_MENU_VOICE, SETTINGS_MENU_VOLUME, SETTINGS_MENU_BEEP_IGNORE, SHUTDOWN_MENU, STARTUP_MENU, TIME_MENU_DAY, TIME_MENU_HOUR, TIME_MENU_MINUTE, TIME_MENU_MONTH, TIME_MENU_SECOND, TIME_MENU_YEAR, UPDATE_MENU, READING_MENU_STOP, READING_MENU_NIL, READING_MENU_UPLOAD};
 
@@ -858,6 +858,7 @@ impl CharacterDisplay {
                                                             // make sure to iterate through the vec in reverse so we don't have some weird loop issues
                                                             let num_readers = u_readers.len();
                                                             let mut connected_readers: usize = 0;
+                                                            let mut failed_readers: usize = 0;
                                                             for ix in (0..num_readers).rev() {
                                                                 let mut reader = u_readers.remove(ix);
                                                                 if reader.is_busy() != Some(true) {
@@ -895,13 +896,14 @@ impl CharacterDisplay {
                                                                         },
                                                                         Err(e) => {
                                                                             println!("Error connecting to reader: {e}");
+                                                                            failed_readers += 1;
                                                                         }
                                                                     }
                                                                     thread::sleep(Duration::from_millis(CONNECTION_CHANGE_PAUSE));
                                                                 }
                                                                 u_readers.insert(ix, reader);
                                                             }
-                                                            if connected_readers == num_readers {
+                                                            if all_started(connected_readers, failed_readers) {
                                                                 self.sound.notify_custom(SoundType::Connected);
                                                             }
                                                         }

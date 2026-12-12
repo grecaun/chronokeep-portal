@@ -1167,6 +1167,7 @@ fn handle_stream(
                                     // make sure to iterate through the vec in reverse so we don't have some weird loop issues
                                     let num_readers = u_readers.len();
                                     let mut connected_readers: usize = 0;
+                                    let mut failed_readers: usize = 0;
                                     for ix in (0..num_readers).rev() {
                                         let mut reader = u_readers.remove(ix);
                                         if reader.is_busy() != Some(true) {
@@ -1204,6 +1205,7 @@ fn handle_stream(
                                                 },
                                                 Err(e) => {
                                                     println!("Error connecting to reader: {e}");
+                                                    failed_readers += 1;
                                                     no_error = write_error(&client, errors::Errors::ReaderConnection {
                                                         message: format!("error connecting to reader: {e}")
                                                     });
@@ -1212,7 +1214,7 @@ fn handle_stream(
                                         }
                                         u_readers.insert(ix, reader);
                                     }
-                                    if num_readers == connected_readers {
+                                    if sound::all_started(connected_readers, failed_readers) {
                                         sound.notify_custom(SoundType::Connected);
                                     }
                                     thread::sleep(Duration::from_millis(CONNECTION_CHANGE_PAUSE));

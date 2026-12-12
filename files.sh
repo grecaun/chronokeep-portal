@@ -6,7 +6,20 @@ QUIT_SERVICE_NAME=portal-quit
 UPDATE_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/update.sh'
 UNINSTALL_SCRIPT_URL='https://raw.githubusercontent.com/grecaun/chronokeep-portal/main/uninstall.sh'
 
-VERSION=5
+VERSION=6
+
+# Downloads $1 to $2. The file is only put in place once all of it has arrived, so a server error or
+# a lost connection leaves the old one alone.
+fetch()
+{
+    if curl -fL "$1" -o "$2.new" > /dev/null 2>&1; then
+        mv "$2.new" "$2"
+    else
+        rm -f "$2.new"
+        echo "Unable to download $1"
+        return 1
+    fi;
+}
 
 help_function()
 {
@@ -75,7 +88,7 @@ echo "------------------------------------------------"
 if ! [[ -e ${DEST}update.sh ]] || [[ $FORCE_CREATE == true ]]; then
     echo "------------ Fetching update script ------------"
     echo "------------------------------------------------"
-    curl -L ${UPDATE_SCRIPT_URL} -o ${DEST}update.sh > /dev/null 2>&1
+    fetch ${UPDATE_SCRIPT_URL} ${DEST}update.sh
     sudo chown $USER:root ${DEST}update.sh
     sudo chmod +x ${DEST}update.sh
 fi;
@@ -85,7 +98,7 @@ echo "------------------------------------------------"
 if ! [[ -e ${DEST}uninstall.sh ]] || [[ $FORCE_CREATE == true ]]; then
     echo "---------- Fetching uninstall script -----------"
     echo "------------------------------------------------"
-    curl -L ${UNINSTALL_SCRIPT_URL} -o ${DEST}uninstall.sh > /dev/null 2>&1
+    fetch ${UNINSTALL_SCRIPT_URL} ${DEST}uninstall.sh
     sudo chown $USER:root ${DEST}uninstall.sh
     sudo chmod +x ${DEST}uninstall.sh
 fi;

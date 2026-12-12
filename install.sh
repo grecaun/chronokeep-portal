@@ -100,7 +100,11 @@ if ! [[ -e ${DEST}logs/ ]]; then
 fi;
 sudo chown -R $USER:root ${DEST}
 if ! [[ -e ${DEST}files.sh ]]; then
-    curl -L ${FILES_SCRIPT_URL} -o ${DEST}files.sh > /dev/null 2>&1
+    if ! curl -fL ${FILES_SCRIPT_URL} -o ${DEST}files.sh > /dev/null 2>&1; then
+        rm -f ${DEST}files.sh
+        echo "Unable to download files.sh. Please run this script again."
+        exit 1
+    fi;
     sudo chmod +x ${DEST}files.sh
 fi;
 ${DEST}files.sh $FORCE_CREATE
@@ -111,23 +115,27 @@ if ! [[ -e ${DEST}/chronokeep-portal ]]; then
     echo "---------------- Fetching portal ---------------"
     echo "------------------------------------------------"
     DOWNLOAD_URL=$(curl ${PORTAL_REPO_URL} 2>&1 | grep browser_download_url | grep ${TARGET} | sed -e "s/[\",]//g" | sed -e "s/browser_download_url://")
-    curl -L ${DOWNLOAD_URL} -o ${DEST}release-portal.tar.gz 2> /dev/null
-    if [[ $? -eq 0 ]]; then
-        gunzip ${DEST}release-portal.tar.gz
-        tar -xf ${DEST}release-portal.tar -C ${DEST}
-        rm ${DEST}release-portal.tar
+    if ! curl -fL ${DOWNLOAD_URL} -o ${DEST}release-portal.tar.gz 2> /dev/null ||
+        ! gunzip -f ${DEST}release-portal.tar.gz ||
+        ! tar -xf ${DEST}release-portal.tar -C ${DEST}; then
+        rm -f ${DEST}release-portal.tar ${DEST}release-portal.tar.gz
+        echo "Unable to download Portal. Please run this script again."
+        exit 1
     fi;
+    rm -f ${DEST}release-portal.tar
 fi;
 if ! [[ -e ${DEST}/chronokeep-portal-quit ]]; then
     echo "-------------- Fetching portal quit ------------"
     echo "------------------------------------------------"
     DOWNLOAD_URL=$(curl ${QUIT_REPO_URL} 2>&1 | grep browser_download_url | grep ${TARGET} | sed -e "s/[\",]//g" | sed -e "s/browser_download_url://")
-    curl -L ${DOWNLOAD_URL} -o ${DEST}release-portal-quit.tar.gz 2> /dev/null
-    if [[ $? -eq 0 ]]; then
-        gunzip ${DEST}release-portal-quit.tar.gz
-        tar -xf ${DEST}release-portal-quit.tar -C ${DEST}
-        rm ${DEST}release-portal-quit.tar
+    if ! curl -fL ${DOWNLOAD_URL} -o ${DEST}release-portal-quit.tar.gz 2> /dev/null ||
+        ! gunzip -f ${DEST}release-portal-quit.tar.gz ||
+        ! tar -xf ${DEST}release-portal-quit.tar -C ${DEST}; then
+        rm -f ${DEST}release-portal-quit.tar ${DEST}release-portal-quit.tar.gz
+        echo "Unable to download Portal Quit. Please run this script again."
+        exit 1
     fi;
+    rm -f ${DEST}release-portal-quit.tar
 fi;
 echo "---------- Reloading systemctl daemons ---------"
 echo "------------------------------------------------"

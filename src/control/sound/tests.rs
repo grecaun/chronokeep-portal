@@ -98,6 +98,14 @@ fn forgetting_leaves_a_chip_marked_again_since() {
 }
 
 #[test]
+fn connected_is_only_played_when_readers_started() {
+    assert!(!all_started(0, 0), "no readers, or all of them already reading");
+    assert!(all_started(2, 0));
+    assert!(!all_started(1, 1));
+    assert!(!all_started(0, 2));
+}
+
+#[test]
 fn missing_custom_file_is_skipped() {
     assert!(crate::sound_board::open_custom("./sound/not-a-real-file.mp3").is_none());
 }
