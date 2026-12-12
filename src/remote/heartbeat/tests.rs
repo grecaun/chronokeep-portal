@@ -165,7 +165,7 @@ fn sends_right_away_then_stops_promptly() {
     let t = thread::spawn(move || run_loop(&t_signal, INTERVAL, move || {
         let _ = built_tx.send(());
         Vec::new()
-    }));
+    }, |_| true));
     built_rx.recv_timeout(Duration::from_secs(1)).expect("first heartbeat built right away");
     let begin = Instant::now();
     signal.stop();
@@ -180,7 +180,7 @@ fn sends_every_interval_until_stopped() {
     let a = api(api::API_TYPE_CHRONOKEEP_REMOTE, &url, true, "");
     let signal = Arc::new(StopSignal::default());
     let t_signal = signal.clone();
-    let t = thread::spawn(move || run_loop(&t_signal, Duration::from_millis(100), move || vec![(a.clone(), beat())]));
+    let t = thread::spawn(move || run_loop(&t_signal, Duration::from_millis(100), move || vec![(a.clone(), beat())], |_| true));
     for _ in 0..3 {
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("heartbeat sent");
         assert_eq!(got.request_line, "POST /heartbeat HTTP/1.1");
@@ -190,6 +190,35 @@ fn sends_every_interval_until_stopped() {
     while rx.try_recv().is_ok() {}
     thread::sleep(Duration::from_millis(300));
     assert!(rx.try_recv().is_err(), "heartbeat sent after stop");
+}
+
+#[test]
+fn an_api_turned_off_while_another_is_slow_gets_no_heartbeat() {
+    let path = "./test_heartbeat_turned_off_meanwhile.sqlite";
+    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    let (url, rx) = fake_remote(200, "");
+    // The first API turns the second off while it's being sent to.
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_url = format!("http://{}/", slow.local_addr().unwrap());
+    let save = |sq: &mut sqlite::SQLite, id: i64, name: &str, uri: &str, enabled: bool| sq.save_api(&Api::new(
+        id, String::from(name), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF), String::from("key"),
+        String::from(uri), enabled, true, String::new())).unwrap();
+    save(&mut sq, 0, "slow", &slow_url, true);
+    let second = save(&mut sq, 0, "second", &url, true);
+    let sqlite = Arc::new(Mutex::new(sq));
+    let signal = Arc::new(StopSignal::default());
+    let (t_signal, t_sqlite, t_wanted) = (signal.clone(), sqlite.clone(), sqlite.clone());
+    let t = thread::spawn(move || run_loop(&t_signal, INTERVAL,
+        move || t_sqlite.lock().unwrap().get_apis().unwrap().into_iter().map(|a| (a, beat())).collect(),
+        |api| still_wanted(&t_wanted, api)));
+    let (stream, _) = slow.accept().unwrap();
+    save(&mut sqlite.lock().unwrap(), second, "second", &url, false);
+    drop(stream);
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_err(), "nothing is sent to a turned off API");
+    signal.stop();
+    t.join().unwrap();
+    drop(sqlite);
+    _ = std::fs::remove_file(path);
 }
 
 #[test]

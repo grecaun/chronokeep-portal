@@ -181,7 +181,7 @@ pub fn upload_reads_to(
 }
 
 /// The saved API with `api`'s id, if it still has the same address and key.
-fn saved_unchanged(sq: &sqlite::SQLite, api: &api::Api) -> Option<api::Api> {
+pub(crate) fn saved_unchanged(sq: &sqlite::SQLite, api: &api::Api) -> Option<api::Api> {
     sq.get_apis().ok()?.into_iter().find(|a| a.id() == api.id() && a.uri() == api.uri() && a.token() == api.token())
 }
 

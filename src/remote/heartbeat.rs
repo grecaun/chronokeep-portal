@@ -157,7 +157,7 @@ impl Heartbeat {
     /// Sends a heartbeat right away, then every INTERVAL, until `stop` is called.
     pub fn run(&self) {
         let this = self.clone();
-        run_loop(&self.signal, INTERVAL, move || this.build());
+        run_loop(&self.signal, INTERVAL, move || this.build(), |api| still_wanted(&self.sqlite, api));
         println!("Heartbeat thread stopping.");
     }
 }
@@ -230,10 +230,21 @@ pub(crate) fn with_device_names(state: HeartbeatState, apis: Vec<Api>) -> Vec<(A
     }).collect()
 }
 
-/// Sends `build()`'s heartbeats every `interval` until `signal` is stopped.
-pub(crate) fn run_loop<F>(signal: &StopSignal, interval: Duration, build: F)
+/// Whether `api` should still get heartbeats, as it's saved now.
+pub(crate) fn still_wanted(sqlite: &Arc<Mutex<sqlite::SQLite>>, api: &Api) -> bool {
+    match sqlite.lock() {
+        Ok(sq) => remote_util::saved_unchanged(&sq, api).is_some_and(|a| is_heartbeat_api(&a)),
+        Err(_) => false,
+    }
+}
+
+/// Sends `build()`'s heartbeats every `interval` until `signal` is stopped. `wanted` is asked
+/// just before each one is sent: the APIs take turns, so one could be turned off while another
+/// was slow to answer, and before, its heartbeat was still sent.
+pub(crate) fn run_loop<F, W>(signal: &StopSignal, interval: Duration, build: F, wanted: W)
 where
     F: Fn() -> Vec<(Api, HeartbeatState)>,
+    W: Fn(&Api) -> bool,
 {
     let client = match remote_util::http_client(HTTP_TIMEOUT) {
         Ok(c) => c,
@@ -255,6 +266,9 @@ where
         for (api, hb) in build() {
             if signal.is_stopped() {
                 break;
+            }
+            if !wanted(&api) {
+                continue;
             }
             if let Err(e) = send(&client, &api, &hb) {
                 println!("Error sending heartbeat to {}: {e}", api.nickname());

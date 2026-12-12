@@ -20,7 +20,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::fs;
 
-use crate::control::socket::{errors::Errors, save_api_list};
+use crate::control::socket::{errors::Errors, save_api_list, save_one_api};
 use crate::database::{sqlite::tests::setup_tests, Database};
 use crate::network::api::{self, Api};
 
@@ -94,6 +94,33 @@ fn saves_nothing_if_any_api_is_another_kind() {
     ]);
     assert!(matches!(result, Err(Errors::InvalidApiType { .. })), "{result:?}");
     assert!(saved(&sq).is_empty());
+    drop(sq);
+    _ = fs::remove_file(path);
+}
+
+#[test]
+fn what_a_save_leaves_out_stays_as_it_was() {
+    let path = "./test_api_save_left_out.sqlite";
+    let mut sq = setup_tests(path);
+    let kind = String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF);
+    let id = sq.save_api(&Api::new(0, String::from("a"), kind.clone(), String::from("key"),
+        String::from("http://10.0.0.2:8181/"), false, true, String::from("Finish"))).unwrap();
+    // A client that doesn't know about these fields renames the API, then saves the whole list.
+    let left_out = |id: i64, name: &str| Api::from_save(id, String::from(name), kind.clone(), format!("key-{name}"),
+        String::from("http://10.0.0.2:8181/"), None, None, None);
+    save_one_api(&mut sq, left_out(id, "b")).unwrap();
+    save_api_list(&mut sq, vec![left_out(id, "c")]).unwrap();
+    let apis = sq.get_apis().unwrap();
+    assert_eq!(apis.len(), 1);
+    assert_eq!(apis[0].nickname(), "c");
+    assert!(!apis[0].enabled(), "still turned off");
+    assert!(apis[0].heartbeat());
+    assert_eq!(apis[0].device_name(), "Finish");
+    // A new one is turned on, without heartbeat.
+    let new = save_one_api(&mut sq, left_out(0, "new")).unwrap();
+    let apis = sq.get_apis().unwrap();
+    let new = apis.iter().find(|a| a.id() == new).unwrap();
+    assert!(new.enabled() && !new.heartbeat());
     drop(sq);
     _ = fs::remove_file(path);
 }

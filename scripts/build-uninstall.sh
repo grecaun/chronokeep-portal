@@ -46,8 +46,8 @@ if [[ -e /home/$USER/portal-quit ]]; then
 fi;
 echo "------ Removing git directories as safe. -------"
 echo "------------------------------------------------"
-git config --global --unset safe.direcotry /home/$USER/portal
-git config --global --unset safe.direcotry /home/$USER/portal-quit
+git config --global --unset safe.directory '/home/'$USER'/portal$'
+git config --global --unset safe.directory '/home/'$USER'/portal-quit$'
 if [[ -e /portal/ ]]; then
     echo "---------- Removing portal directory. ----------"
     echo "------------------------------------------------"

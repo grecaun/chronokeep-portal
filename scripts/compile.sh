@@ -23,8 +23,9 @@ else
     echo "---------------------------------------------------------------------------------"
     exit 1
 fi;
-git stash
-git stash drop
+# Undo the version change above. Stashing and dropping it deleted an older stash whenever there
+# was nothing to undo, and any other changes not yet committed.
+git checkout -- Cargo.toml Cargo.lock
 echo Creating tar
 echo "---------------------------------------------------------------------------------"
 tar -cvf ${ARCH}-${FILE_VERSION}.tar -C target/release/ chronokeep-portal ../../version.txt

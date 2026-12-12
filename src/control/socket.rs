@@ -1457,20 +1457,7 @@ fn handle_stream(
                         api::API_TYPE_CHRONOKEEP_REMOTE |
                         api::API_TYPE_CHRONOKEEP_REMOTE_SELF => {
                             if let Ok(mut sq) = sqlite.lock() {
-                                let t_uri = api_uri(&kind, &uri);
-                                let enable = enabled.unwrap_or(true);
-                                let heart = heartbeat.unwrap_or(false);
-                                let dev = device_name.unwrap_or("".into());
-                                match sq.save_api(&api::Api::new(
-                                    id,
-                                    name,
-                                    kind,
-                                    token,
-                                    t_uri,
-                                    enable,
-                                    heart,
-                                    dev
-                                )) {
+                                match save_one_api(&mut sq, api::Api::from_save(id, name, kind, token, uri, enabled, heartbeat, device_name)) {
                                     Ok(_) => {
                                         match sq.get_apis() {
                                             Ok(apis) => {
@@ -2168,6 +2155,22 @@ pub(crate) fn api_uri(kind: &str, uri: &str) -> String {
     uri
 }
 
+/// Saves an API sent by a client. Anything the client left out stays as it was saved.
+pub(crate) fn save_one_api(sq: &mut sqlite::SQLite, api: Api) -> Result<i64, crate::database::DBError> {
+    let saved = if api.id() > 0 { sq.get_apis()?.into_iter().find(|s| s.id() == api.id()) } else { None };
+    let api = api.fill_unset(saved.as_ref());
+    sq.save_api(&api::Api::new(
+        api.id(),
+        String::from(api.nickname()),
+        String::from(api.kind()),
+        String::from(api.token()),
+        api_uri(api.kind(), api.uri()),
+        api.enabled(),
+        api.heartbeat(),
+        String::from(api.device_name()),
+    ))
+}
+
 /// Saves a list of APIs sent by a client. Any number of Chronokeep Remote APIs can be saved,
 /// but nothing is saved if one of them is another kind of API. Each URI is saved ending in "/",
 /// since request URLs are built by adding a path straight onto it.
@@ -2177,18 +2180,7 @@ pub(crate) fn save_api_list(sq: &mut sqlite::SQLite, list: Vec<Api>) -> Result<(
     }
     let mut error_saving = false;
     for a in list {
-        let uri = api_uri(a.kind(), a.uri());
-        let saved = sq.save_api(&api::Api::new(
-            a.id(),
-            String::from(a.nickname()),
-            String::from(a.kind()),
-            String::from(a.token()),
-            uri,
-            a.enabled(),
-            a.heartbeat(),
-            String::from(a.device_name()),
-        ));
-        if saved.is_err() {
+        if save_one_api(sq, a).is_err() {
             error_saving = true;
         }
     }

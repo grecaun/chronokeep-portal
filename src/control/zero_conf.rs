@@ -31,11 +31,17 @@ pub const ZERO_CONF_PORT: u16 = 4488;
 /// How often to look for network interfaces that have come up since the last look.
 const INTERFACE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// An address and the number the system gave the interface that has it. An adapter that is
+/// unplugged and plugged back in gets a new number, and has to join the multicast group again
+/// even if it gets the same address. Before, only the address was looked at, so one back within
+/// INTERFACE_CHECK_INTERVAL never joined again, and portal couldn't be found through it.
+type InterfaceAddress = (Option<u32>, Ipv4Addr);
+
 /// The addresses in `current` that haven't joined the multicast group yet.
-pub(crate) fn new_interfaces(joined: &HashSet<Ipv4Addr>, current: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+pub(crate) fn new_interfaces(joined: &HashSet<InterfaceAddress>, current: &[InterfaceAddress]) -> Vec<InterfaceAddress> {
     let mut seen = HashSet::new();
     current.iter().copied()
-        .filter(|ip| !ip.is_loopback() && !joined.contains(ip) && seen.insert(*ip))
+        .filter(|a| !a.1.is_loopback() && !joined.contains(a) && seen.insert(*a))
         .collect()
 }
 
@@ -54,10 +60,10 @@ fn already_joined(e: &std::io::Error) -> bool {
 }
 
 /// This computer's IPv4 addresses.
-fn interface_addresses() -> Vec<Ipv4Addr> {
+fn interface_addresses() -> Vec<InterfaceAddress> {
     match if_addrs::get_if_addrs() {
         Ok(addrs) => addrs.into_iter().filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(addr) => Some(addr.ip),
+            if_addrs::IfAddr::V4(addr) => Some((iface.index, addr.ip)),
             _ => None,
         }).collect(),
         Err(e) => {
@@ -74,7 +80,7 @@ pub struct ZeroConf {
     keepalive: Arc<Mutex<bool>>,
     socket: UdpSocket,
     /// Addresses that have joined the multicast group.
-    joined: Mutex<HashSet<Ipv4Addr>>,
+    joined: Mutex<HashSet<InterfaceAddress>>,
 }
 
 impl ZeroConf {
@@ -150,16 +156,16 @@ impl ZeroConf {
         let Ok(multicast) = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR) else { return };
         let Ok(mut joined) = self.joined.lock() else { return };
         let current = interface_addresses();
-        joined.retain(|ip| current.contains(ip));
-        for ip in new_interfaces(&joined, &current) {
+        joined.retain(|a| current.contains(a));
+        for (index, ip) in new_interfaces(&joined, &current) {
             match self.socket.join_multicast_v4(&multicast, &ip) {
                 Ok(_) => {
                     println!("Successfully joined multicast group on ip {ip}.");
-                    joined.insert(ip);
+                    joined.insert((index, ip));
                 },
                 // Its interface already joined, under another address.
                 Err(e) if already_joined(&e) => {
-                    joined.insert(ip);
+                    joined.insert((index, ip));
                 },
                 Err(e) => println!("Unable to join multicast group on ip {ip}. {e}"),
             }
@@ -232,7 +238,7 @@ impl ZeroConf {
         }
         // Leave the multicast group on every interface that joined it.
         if let Ok(multicast) = Ipv4Addr::from_str(ZERO_CONF_MULTICAST_ADDR) {
-            let joined: Vec<Ipv4Addr> = self.joined.lock().map(|j| j.iter().copied().collect()).unwrap_or_default();
+            let joined: Vec<Ipv4Addr> = self.joined.lock().map(|j| j.iter().map(|(_, ip)| *ip).collect()).unwrap_or_default();
             for ip in joined {
                 match self.socket.leave_multicast_v4(&multicast, &ip) {
                     Ok(_) => println!("Successfully left multicast group on ip {ip}."),
@@ -266,15 +272,19 @@ mod tests {
 
     #[test]
     fn only_interfaces_not_yet_joined_are_joined() {
-        let lan = Ipv4Addr::new(192, 168, 1, 20);
-        let wifi = Ipv4Addr::new(10, 0, 0, 5);
+        let loopback = (Some(1), Ipv4Addr::LOCALHOST);
+        let lan = (Some(2), Ipv4Addr::new(192, 168, 1, 20));
+        let wifi = (Some(3), Ipv4Addr::new(10, 0, 0, 5));
         let mut joined = HashSet::new();
         // At boot only the LAN is up.
-        assert_eq!(new_interfaces(&joined, &[Ipv4Addr::LOCALHOST, lan]), [lan]);
+        assert_eq!(new_interfaces(&joined, &[loopback, lan]), [lan]);
         joined.insert(lan);
         // Wi-Fi comes up later.
-        assert_eq!(new_interfaces(&joined, &[Ipv4Addr::LOCALHOST, lan, wifi, wifi]), [wifi]);
+        assert_eq!(new_interfaces(&joined, &[loopback, lan, wifi, wifi]), [wifi]);
         joined.insert(wifi);
         assert!(new_interfaces(&joined, &[lan, wifi]).is_empty());
+        // The Wi-Fi adapter is unplugged and plugged back in, and gets the same address.
+        let replugged = (Some(4), wifi.1);
+        assert_eq!(new_interfaces(&joined, &[lan, replugged]), [replugged]);
     }
 }

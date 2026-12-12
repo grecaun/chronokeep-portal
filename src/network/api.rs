@@ -58,6 +58,19 @@ impl Api {
         }
     }
 
+    /// An API from a client's save, where the last three can be left out.
+    pub fn from_save(
+        id: i64,
+        nickname: String,
+        kind: String,
+        token: String,
+        uri: String,
+        enabled: Option<bool>,
+        heartbeat: Option<bool>,
+        device_name: Option<String>) -> Api {
+        Api { id, nickname, kind, token, uri, enabled, heartbeat, device_name }
+    }
+
     pub fn id(&self) -> i64 {
         self.id
     }
@@ -100,6 +113,18 @@ impl Api {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = Some(enabled);
+    }
+
+    /// Fills in anything left out of a save with what `saved`, the API as it is now, has.
+    /// Before, a save without `enabled` turned a turned off API back on, so reads, heartbeats
+    /// and notifications went to it again. A new API still gets the defaults above.
+    pub fn fill_unset(mut self, saved: Option<&Api>) -> Api {
+        if let Some(saved) = saved {
+            self.enabled = self.enabled.or(saved.enabled);
+            self.heartbeat = self.heartbeat.or(saved.heartbeat);
+            self.device_name = self.device_name.or_else(|| saved.device_name.clone());
+        }
+        self
     }
 
     pub fn equal(&self, other: &Api) -> bool {
