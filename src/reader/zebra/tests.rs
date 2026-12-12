@@ -290,6 +290,33 @@ fn a_failing_step_is_retried_then_gives_up() {
 }
 
 #[test]
+fn a_step_the_reader_does_not_understand_is_retried_then_gives_up() {
+    // Before, an ERROR_MESSAGE was only logged, so the reader stayed connecting until stopped.
+    let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
+    s.expected = Some(50);
+    send(&mut s.reader, &message(message_types::ERROR_MESSAGE, 50, &failure()));
+    let mut pending = Vec::new();
+    let data = read_once(&mut s.portal, &mut pending).unwrap();
+    assert_eq!(data.status_messages, vec![(message_types::ERROR_MESSAGE, 50, false)]);
+    // One about another message says nothing about this step.
+    s.respond(message_types::ERROR_MESSAGE, 49, false);
+    assert_eq!((s.attempt, s.expected), (0, Some(50)));
+    for _ in 0..MAX_STEP_ATTEMPTS {
+        let id = s.expected.unwrap();
+        s.respond(message_types::ERROR_MESSAGE, id, false);
+        assert_eq!(s.status, ReaderStatus::ConnectingAddRospec);
+        assert_eq!(received(&mut s.reader).0, message_types::ADD_ROSPEC);
+    }
+    let id = s.expected.unwrap();
+    s.respond(message_types::ERROR_MESSAGE, id, false);
+    assert_eq!(s.status, ReaderStatus::Errored);
+    // While reading, it changes nothing.
+    let mut s = Steps::new(ReaderStatus::Connected);
+    s.respond(message_types::ERROR_MESSAGE, 50, false);
+    assert_eq!(s.status, ReaderStatus::Connected);
+}
+
+#[test]
 fn a_success_starts_the_attempt_count_over() {
     let mut s = Steps::new(ReaderStatus::ConnectingAddRospec);
     s.respond(message_types::ADD_ROSPEC_RESPONSE, 0, false);

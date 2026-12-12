@@ -172,14 +172,15 @@ sudo systemctl start portal
 if ! [[ -e /etc/sudoers.d/chronoportal ]]; then
     echo "----------- Setting up nopasswd sudo -----------"
     echo "------------------------------------------------"
-    if [[ -e /etc/sudoers.d/010_pi-nopasswd ]]; then
-        sudo rm /etc/sudoers.d/010_pi-nopasswd
-    fi;
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/date" | sudo tee /etc/sudoers.d/chronoportal
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/reboot" | sudo tee -a /etc/sudoers.d/chronoportal
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/shutdown" | sudo tee -a /etc/sudoers.d/chronoportal
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl" | sudo tee -a /etc/sudoers.d/chronoportal
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/hwclock" | sudo tee -a /etc/sudoers.d/chronoportal
+    # Last, since removing it can make sudo start asking for a password.
+    if [[ -e /etc/sudoers.d/010_pi-nopasswd ]]; then
+        sudo rm /etc/sudoers.d/010_pi-nopasswd
+    fi;
 fi;
 echo "--------- Setting base volume to 100%. ---------"
 echo "------------------------------------------------"

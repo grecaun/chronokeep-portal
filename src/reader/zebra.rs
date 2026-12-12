@@ -706,7 +706,11 @@ fn on_response(
         }
         return;
     };
-    if kind != wanted {
+    // A reader that can't make sense of a request answers with ERROR_MESSAGE and the request's
+    // id instead of the usual response. Before, that was only logged, so a reader that did this
+    // stayed on "connecting" until it was stopped.
+    let not_understood = kind == message_types::ERROR_MESSAGE && is_connecting(status) && *expected_id == Some(id);
+    if kind != wanted && !not_understood {
         println!("Ignoring {name} while {:?}.", status);
         return;
     }
@@ -1221,6 +1225,7 @@ fn handle_message(
                 Err(e) => e.to_string(),
             };
             println!("Reader reported an error with message {}: {detail}", info.id);
+            output.status_messages.push((info.kind, info.id, false));
             log_to_file(file, &format!("{name} - {detail}"));
         },
         _ => {

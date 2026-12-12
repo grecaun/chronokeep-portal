@@ -149,14 +149,16 @@ sudo systemctl start ${SERVICE_NAME}
 if ! [[ -e /etc/sudoers.d/chronoportal ]] || [[ $FORCE_CREATE == "-f" ]]; then
     echo "----------- Setting up nopasswd sudo -----------"
     echo "------------------------------------------------"
-    if [[ -e /etc/sudoers.d/010_pi-nopasswd ]]; then
-        sudo rm /etc/sudoers.d/010_pi-nopasswd
-    fi;
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/date" | sudo tee /etc/sudoers.d/chronoportal > /dev/null 2>&1
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/reboot" | sudo tee -a /etc/sudoers.d/chronoportal > /dev/null 2>&1
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/shutdown" | sudo tee -a /etc/sudoers.d/chronoportal > /dev/null 2>&1
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl" | sudo tee -a /etc/sudoers.d/chronoportal > /dev/null 2>&1
     sudo echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/hwclock" | sudo tee -a /etc/sudoers.d/chronoportal > /dev/null 2>&1
+    # Last, since removing it can make sudo start asking for a password. Before, it went first, so on a
+    # new Raspberry Pi each line above could ask for one, twice at once.
+    if [[ -e /etc/sudoers.d/010_pi-nopasswd ]]; then
+        sudo rm /etc/sudoers.d/010_pi-nopasswd
+    fi;
 fi;
 echo "--------------- Install complete ---------------"
 echo "------------------------------------------------"
