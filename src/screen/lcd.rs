@@ -149,11 +149,6 @@ impl Lcd {
         self.track(res)
     }
 
-    pub fn backlight(&mut self, on: bool) -> Result<(), String> {
-        let res = on_device!(self, d => d.backlight(on));
-        self.track(res)
-    }
-
     pub fn show_display(&mut self, on: bool) -> Result<(), String> {
         let res = on_device!(self, d => d.show_display(on));
         self.track(res)

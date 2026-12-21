@@ -1370,7 +1370,6 @@ impl CharacterDisplay {
                     SCREEN_OFF => {
                         drop(info);
                         let _ = lcd.clear();
-                        //let _ = lcd.backlight(false);
                         let _ = lcd.show_display(false);
                     }
                     _ => {}
