@@ -24,7 +24,7 @@ use ina219::SyncIna219;
 use rppal::i2c::I2c;
 use chrono::{DateTime, Local};
 
-use crate::{battery_level::{keep_trying, Alert, Alerts, Estimator, Level}, control::{Control, socket::notifications::APINotification}, sqlite, notifier};
+use crate::{battery_level::{keep_trying, shunt_microohms, Alert, Alerts, Estimator, Level}, control::{Control, socket::notifications::APINotification}, sqlite, notifier};
 
 pub const BATT_SLEEP_MILLISEC: u64 = 300;
 /// How many times, and how far apart, to try to connect to the battery sensor.
@@ -55,7 +55,7 @@ impl Checker {
             notifier,
             control_sockets,
             sqlite,
-            estimator: Estimator::default(),
+            estimator: Estimator::new(shunt_microohms(std::env::var("PORTAL_SHUNT_MICROOHMS").ok())),
             alerts: Alerts::default(),
         }
     }
@@ -96,7 +96,12 @@ impl Checker {
             thread::sleep(conversion_time);
             if let Ok(Some(_)) = ina.next_measurement() {
                 if let Ok(voltage) = ina.bus_voltage() {
-                    self.set_percentage(voltage.voltage_mv());
+                    // portals without a current shunt have VIN+ and VIN- tied together, so this reads about 0
+                    let shunt_uv: i32 = match ina.shunt_voltage() {
+                        Ok(shunt) => shunt.shunt_voltage_uv(),
+                        Err(_) => 0,
+                    };
+                    self.set_percentage(voltage.voltage_mv(), shunt_uv);
                 } else {
                     println!("Error checking voltage.");
                 }
@@ -110,18 +115,22 @@ impl Checker {
         }
     }
 
-    fn set_percentage(&mut self, voltage: u16) {
-        let Level { percent: percentage, voltage: average_voltage } = self.estimator.update(voltage, Instant::now());
+    fn set_percentage(&mut self, voltage: u16, shunt_uv: i32) {
+        let Level { percent: percentage, voltage: average_voltage, current } = self.estimator.update(voltage, shunt_uv, Instant::now());
         let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(t) => { t.as_secs() }
             Err(_) => { 0 }
         };
         if now % 30 == 0 {
-            eprintln!("{} {}% {}mV -- {}mV", now, percentage, average_voltage, voltage);
+            match current {
+                Some(ma) => eprintln!("{} {}% {}mV -- {}mV {}mA {}uV", now, percentage, average_voltage, voltage, ma, shunt_uv),
+                None => eprintln!("{} {}% {}mV -- {}mV", now, percentage, average_voltage, voltage),
+            }
         }
         if let Ok(mut control) = self.control.lock() {
             control.battery = percentage;
             control.battery_voltage = format!("{}", average_voltage);
+            control.battery_current = current;
         }
         let date_time: DateTime<Local> = SystemTime::now().into();
         let time = format!("{}", date_time.format("%Y/%m/%d %T"));

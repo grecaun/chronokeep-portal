@@ -97,6 +97,8 @@ pub struct Control {
     pub enable_ntfy: bool,
     pub battery: u8,
     pub battery_voltage: String,
+    /// The current drawn from the battery in mA, or None without a current shunt (not saved to the database).
+    pub battery_current: Option<i32>,
     /// The CPU temperature in °C, or None when it can't be read (see temperature.rs).
     pub temperature: Option<f32>,
     pub screen_type: String,
@@ -180,6 +182,7 @@ impl Control {
             enable_ntfy: defaults::DEFAULT_ENABLE_NTFY,
             battery: 0,
             battery_voltage: String::from("0"),
+            battery_current: None,
             temperature: None,
             screen_type: String::from(defaults::DEFAULT_SCREEN_TYPE),
             beep_ignore: defaults::DEFAULT_BEEP_IGNORE,

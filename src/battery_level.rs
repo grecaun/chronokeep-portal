@@ -31,9 +31,41 @@ pub const CHARGING_MV: usize = 13800;
 /// The percentage used for charging. Anything above 110 is considered charging.
 pub const CHARGING_PERCENT: u8 = 150;
 
+/// The resistance (µΩ) of the current shunt, used when PORTAL_SHUNT_MICROOHMS isn't set. A
+/// 20 A / 75 mV FL-2 shunt is 3.75 mΩ.
+pub const DEFAULT_SHUNT_MICROOHMS: u32 = 3750;
+/// A shunt is in place when its average reading is at least this far from zero (µV). With
+/// VIN+ and VIN- tied together, as on portals without one, the sensor reads at most 100 µV
+/// either way, and a running portal draws enough to read several mV through a shunt.
+pub const SHUNT_DETECT_UV: i32 = 1000;
+/// How far the battery's voltage drops for each amp drawn (mΩ). Used to work out the voltage
+/// the battery would show with the readers idle, which is what the curve was measured with.
+/// Estimated from portals reading with antennas attached (December 2026); measure it again
+/// once portals have shunts.
+pub const BATTERY_MILLIOHMS: i32 = 100;
+/// About what portals drew while the curve was measured (mA): 20 Ah over about 9.8 hours with
+/// idle readers. Only the current above (or below) this moves the voltage off the curve.
+pub const CURVE_MILLIAMPS: i32 = 2000;
+
+/// The shunt resistance (µΩ) from PORTAL_SHUNT_MICROOHMS, or DEFAULT_SHUNT_MICROOHMS when
+/// it isn't set or isn't a number above zero.
+pub fn shunt_microohms(value: Option<String>) -> u32 {
+    let mut output = DEFAULT_SHUNT_MICROOHMS;
+    if let Some(value) = value {
+        match value.trim().parse::<u32>() {
+            Ok(v) if v > 0 => output = v,
+            _ => {
+                println!("PORTAL_SHUNT_MICROOHMS isn't a number above 0 ({value}), using {DEFAULT_SHUNT_MICROOHMS}.");
+            },
+        }
+    }
+    output
+}
+
 /// Voltage (mV) and the share of the runtime left (%), lowest first, from full discharges of
 /// five portals with idle readers (November 2026). Readers that are reading draw more, which
-/// lowers the voltage, and haven't been measured. Above 90% the voltage barely changes, so
+/// lowers the voltage; on portals with a current shunt that drop is added back first (see
+/// BATTERY_MILLIOHMS), and on others the percentage reads low. Above 90% the voltage barely changes, so
 /// treat that range as "nearly full".
 const CURVE: [(usize, usize); 20] = [
     (9500, 0), (11300, 1), (11800, 2), (12100, 3), (12470, 5),
@@ -61,28 +93,69 @@ pub fn percent(mv: usize) -> u8 {
 pub struct Level {
     /// 0 to 100, or CHARGING_PERCENT.
     pub percent: u8,
-    /// The short average, in mV.
+    /// The battery's voltage (short average, mV). With a shunt, the shunt's own drop is added
+    /// back, since the sensor measures on the far side of it.
     pub voltage: usize,
+    /// The current drawn (short average, mA), or None when there's no shunt.
+    pub current: Option<i32>,
 }
 
 /// Averages voltage readings. Charging is decided on the short average so it shows up right
 /// away; the percentage uses the long one so it doesn't jump around.
-#[derive(Default)]
 pub struct Estimator {
-    short: VecDeque<usize>,
+    /// Bus voltage (mV) and shunt voltage (µV) readings.
+    short: VecDeque<(usize, i32)>,
     long: VecDeque<(Instant, usize)>,
     charging: bool,
+    shunt_microohms: u32,
+}
+
+impl Default for Estimator {
+    fn default() -> Self {
+        Self::new(DEFAULT_SHUNT_MICROOHMS)
+    }
 }
 
 impl Estimator {
-    /// Takes the latest reading (mV) and returns the battery's level.
-    pub fn update(&mut self, mv: u16, now: Instant) -> Level {
-        let mv = mv as usize;
+    /// An estimator for a portal whose current shunt (if it has one) is `shunt_microohms`.
+    pub fn new(shunt_microohms: u32) -> Self {
+        Self {
+            short: VecDeque::new(),
+            long: VecDeque::new(),
+            charging: false,
+            shunt_microohms: shunt_microohms.max(1),
+        }
+    }
+
+    /// Takes the latest readings, the bus voltage (mV) and the shunt voltage (µV, 0 when it
+    /// couldn't be read), and returns the battery's level.
+    pub fn update(&mut self, mv: u16, shunt_uv: i32, now: Instant) -> Level {
         while self.short.len() >= SHORT_COUNT {
             self.short.pop_front();
         }
-        self.short.push_back(mv);
-        let voltage = self.short.iter().sum::<usize>() / self.short.len();
+        self.short.push_back((mv as usize, shunt_uv));
+        let count = self.short.len();
+        let bus = self.short.iter().map(|(v, _)| v).sum::<usize>() / count;
+        let shunt = self.short.iter().map(|(_, uv)| *uv as i64).sum::<i64>() / count as i64;
+
+        let mut voltage = bus;
+        let mut current: Option<i32> = None;
+        // what the battery would read with the readers idle, which is what the curve is for
+        let mut rested = bus;
+        if shunt.abs() >= SHUNT_DETECT_UV as i64 {
+            // µV / µΩ is amps, so * 1000 is mA
+            let ma = (shunt * 1000 / self.shunt_microohms as i64) as i32;
+            voltage = (bus as i64 + shunt / 1000).max(0) as usize;
+            current = Some(ma);
+            // mA * mΩ is µV, so / 1000 is mV. A negative current means the shunt is wired
+            // backwards, so it isn't trusted for this.
+            if ma >= 0 {
+                let sag = (ma - CURVE_MILLIAMPS) as i64 * BATTERY_MILLIOHMS as i64 / 1000;
+                rested = (voltage as i64 + sag).max(0) as usize;
+            } else {
+                rested = voltage;
+            }
+        }
 
         let charging = voltage > CHARGING_MV;
         if charging != self.charging {
@@ -91,10 +164,10 @@ impl Estimator {
             self.long.clear();
         }
         if charging {
-            return Level { percent: CHARGING_PERCENT, voltage };
+            return Level { percent: CHARGING_PERCENT, voltage, current };
         }
         // The short average is what goes in, so the first entry after unplugging isn't one stray reading.
-        self.long.push_back((now, voltage));
+        self.long.push_back((now, rested));
         while let Some((time, _)) = self.long.front() {
             if now.saturating_duration_since(*time) < LONG_WINDOW {
                 break;
@@ -102,7 +175,7 @@ impl Estimator {
             self.long.pop_front();
         }
         let average = self.long.iter().map(|(_, v)| v).sum::<usize>() / self.long.len();
-        Level { percent: percent(average), voltage }
+        Level { percent: percent(average), voltage, current }
     }
 }
 

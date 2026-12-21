@@ -1263,8 +1263,9 @@ function renderStatus(s) {
     const p = b.percent;
     const level = p <= b.critical ? "bad" : p <= b.low ? "warn" : "ok";
     const label = p <= b.critical ? " · Critical" : p <= b.low ? " · Low" : "";
+    const amps = b.milliamps === null || b.milliamps === undefined ? "" : `, drawing ${(b.milliamps / 1000).toFixed(2)} A`;
     showVital("battery", `Battery ${p}%${label}`, level,
-      `Battery ${p}% (${b.millivolts} mV). The portal warns at ${b.low}% and again at ${b.critical}%.`);
+      `Battery ${p}% (${b.millivolts} mV${amps}). The portal warns at ${b.low}% and again at ${b.critical}%.`);
   }
 }
 

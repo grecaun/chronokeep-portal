@@ -38,4 +38,10 @@ pub struct HeartbeatState {
     /// Why portal is stopping; only in its last heartbeat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopping: Option<&'static str>,
+    /// The current drawn from the battery in mA, left out on portals without a current shunt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_ma: Option<i32>,
+    /// The battery percentage portal works out, left out while charging or without a battery monitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
 }

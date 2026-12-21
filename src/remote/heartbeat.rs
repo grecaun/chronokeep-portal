@@ -108,10 +108,11 @@ impl Heartbeat {
     /// The portal's current state. `build` swaps in each API's device name.
     fn state(&self) -> HeartbeatState {
         let now = chrono::Utc::now().timestamp_millis();
-        let (dev, bat, voltage, chip_type, temperature) = match self.control.lock() {
-            Ok(c) => (c.name.clone(), c.battery, c.battery_voltage.clone(), c.chip_type.clone(), c.temperature),
-            Err(_) => (String::new(), 0, String::new(), String::new(), None),
+        let (dev, bat, voltage, current, chip_type, temperature) = match self.control.lock() {
+            Ok(c) => (c.name.clone(), c.battery, c.battery_voltage.clone(), c.battery_current, c.chip_type.clone(), c.temperature),
+            Err(_) => (String::new(), 0, String::new(), None, String::new(), None),
         };
+        let percent = battery_percent(bat, &voltage);
         let (total, connected, reading) = match self.readers.lock() {
             Ok(readers) => readers_summary(&readers),
             Err(_) => (0, 0, false),
@@ -132,6 +133,8 @@ impl Heartbeat {
             chip_type,
             temperature,
             stopping: None,
+            current_ma: current,
+            battery_percent: percent,
         }
     }
 
@@ -208,6 +211,17 @@ pub fn spawn(heartbeat: Arc<Heartbeat>) -> JoinHandle<()> {
 /// raw value; capping it to 100 first would hide charging.
 pub(crate) fn is_charging(battery: u8) -> bool {
     battery > control::BATTERY_CHARGING_PERCENT
+}
+
+/// The battery percentage to send, or None on portals without a battery monitor (the
+/// voltage stays "0") and while charging, where the percentage means nothing.
+pub(crate) fn battery_percent(battery: u8, voltage: &str) -> Option<u8> {
+    let mut output: Option<u8> = None;
+    let monitored = voltage.trim().parse::<u32>().map(|mv| mv > 0).unwrap_or(false);
+    if monitored && !is_charging(battery) {
+        output = Some(battery.min(100));
+    }
+    output
 }
 
 /// Only Chronokeep Remote APIs that are turned on and have heartbeat turned on get

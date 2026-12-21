@@ -73,7 +73,31 @@ fn beat() -> HeartbeatState {
         chip_type: String::from("DEC"),
         temperature: Some(54.5),
         stopping: None,
+        current_ma: None,
+        battery_percent: None,
     }
+}
+
+#[test]
+fn battery_percent_only_when_monitored_and_not_charging() {
+    assert_eq!(battery_percent(62, "12980"), Some(62));
+    assert_eq!(battery_percent(100, "13700"), Some(100));
+    assert_eq!(battery_percent(0, "0"), None);
+    assert_eq!(battery_percent(0, ""), None);
+    assert_eq!(battery_percent(150, "14200"), None);
+}
+
+#[test]
+fn current_and_percent_are_sent_only_when_known() {
+    let json = serde_json::to_value(beat()).unwrap();
+    assert!(json.get("current_ma").is_none());
+    assert!(json.get("battery_percent").is_none());
+    let mut sensed = beat();
+    sensed.current_ma = Some(3820);
+    sensed.battery_percent = Some(62);
+    let json = serde_json::to_value(sensed).unwrap();
+    assert_eq!(json["current_ma"], 3820);
+    assert_eq!(json["battery_percent"], 62);
 }
 
 fn client() -> reqwest::blocking::Client {

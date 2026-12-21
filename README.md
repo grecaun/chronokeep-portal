@@ -54,8 +54,9 @@ one) using an API key.
 ### Heartbeats
 For each Remote API that is turned on and has heartbeat turned on, portal sends a heartbeat as soon as it starts
 and then every minute: its name (or the API's device name), uptime, battery voltage and
-whether it's charging, upload errors, reader counts, whether it's reading, the chip type, and
-the CPU temperature in °C (left out when it can't be read). When portal is told to stop it sends
+whether it's charging, the battery percentage (`battery_percent`, left out while charging), the
+current drawn in mA (`current_ma`, only with a current shunt), upload errors, reader counts,
+whether it's reading, the chip type, and the CPU temperature in °C (left out when it can't be read). When portal is told to stop it sends
 one last heartbeat saying why (`stopping`: `shutdown`, `restart`, `update` or `quit`), so that can
 be told apart from a lost connection or a dead battery. A shutdown of the computer itself is `quit`.
 
@@ -84,7 +85,19 @@ clients, ntfy and the Remote API.
 
 The percentage is the share of runtime left, from measured full discharges with idle readers,
 averaged over the last 5 minutes. Above 90% the voltage barely changes, so treat that as nearly
-full. Readers that are reading draw more power, so expect it to read low then.
+full. Readers that are reading draw more power, which pulls the voltage down; without a current
+shunt, expect the percentage to read low then.
+
+**Current shunt.** With a shunt in the battery's positive lead (the INA219's own 0.1 Ω shunt
+removed, VIN+ on the battery side of the new shunt and VIN- on the load side), portal also
+measures the current. It finds the shunt by itself: with VIN+ and VIN- tied together, as on
+portals without one, the shunt reading stays near zero. With one, portal adds the shunt's
+voltage drop back to get the battery's voltage, and corrects the voltage for the current
+drawn above the 2 A the curve was measured at (about 100 mV per amp, from portals reading
+with antennas attached) before working out the percentage. Set `PORTAL_SHUNT_MICROOHMS` to the
+shunt's resistance; it defaults to 3750 (a 20 A / 75 mV FL-2 shunt). Every 30 seconds the log
+shows the percentage, the battery voltage, the measured bus voltage, and with a shunt the
+current and the raw shunt reading in µV.
 
 The web page shows the temperature and battery in its header, green normally, amber from the
 first warning level and red from the second, and lists those levels when you hover over them.
@@ -159,6 +172,7 @@ Portal also reads these from a `.env` file in its working directory.
 | `PORTAL_SCREEN_BUS` | I²C bus of the screen; no screen is used without it |
 | `PORTAL_UP_BUTTON`, `PORTAL_DOWN_BUTTON`, `PORTAL_LEFT_BUTTON`, `PORTAL_RIGHT_BUTTON`, `PORTAL_ENTER_BUTTON` | GPIO pins of the buttons |
 | `PORTAL_ZEBRA_SHIFT` | Any value remaps Zebra antenna numbers for Chronokeep's portal boxes |
+| `PORTAL_SHUNT_MICROOHMS` | Resistance of the current shunt in µΩ (default `3750`, a 20 A / 75 mV shunt) |
 
 ## Running
 ```

@@ -492,16 +492,16 @@ fn info(hub: &Hub) -> String {
 /// The portal's latest temperature and battery readings.
 fn status(hub: &Hub) -> String {
     match hub.control.lock() {
-        Ok(c) => status_json(c.temperature, c.battery, &c.battery_voltage),
-        Err(_) => status_json(None, 0, ""),
+        Ok(c) => status_json(c.temperature, c.battery, &c.battery_voltage, c.battery_current),
+        Err(_) => status_json(None, 0, "", None),
     }
 }
 
 /// What `/api/status` sends for the given readings. The battery voltage (in mV) stays "0"
 /// on portals without a battery monitor, so the battery is reported as unknown there. Each
 /// reading comes with the levels where the portal sends its warnings, so the page shows
-/// them the same way.
-fn status_json(temperature: Option<f32>, battery: u8, battery_voltage: &str) -> String {
+/// them the same way. The current (mA) is only there on portals with a current shunt.
+fn status_json(temperature: Option<f32>, battery: u8, battery_voltage: &str, battery_current: Option<i32>) -> String {
     let millivolts = battery_voltage.trim().parse::<u32>().ok().filter(|mv| *mv > 0);
     let charging = millivolts.is_some() && battery > control::BATTERY_CHARGING_PERCENT;
     json!({
@@ -513,6 +513,7 @@ fn status_json(temperature: Option<f32>, battery: u8, battery_voltage: &str) -> 
         "battery": {
             "percent": millivolts.map(|_| battery.min(100)),
             "millivolts": millivolts,
+            "milliamps": millivolts.and(battery_current),
             "charging": charging,
             "low": control::BATTERY_LOW_PERCENT,
             "critical": control::BATTERY_CRITICAL_PERCENT,
