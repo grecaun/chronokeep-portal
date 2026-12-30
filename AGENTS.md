@@ -9,14 +9,23 @@ internet, so losing reads or stopping partway through a race is the worst thing 
 
 ## Before you change anything
 
-- Only change what was asked for. If you find something else that's wrong, say so instead of fixing it, unless you were
-  asked to look for bugs.
+- Only change what was asked for. If you find something else that's wrong, say so instead of fixing it.
 - Treat a reported bug as one example. Fix the one you were asked about, then look for the same mistake elsewhere and
   say where it is.
 - A question isn't a request for a change. Answer it, and leave the code alone.
 - Ask before choosing how something should work for the user when the request doesn't say. Decide small details
   yourself, and mention them at the end.
 - Look for an existing helper, page or test that does something close, and follow it.
+
+## When you're asked to find bugs
+
+However it's worded, being asked to look for bugs means: go through the codebase again looking for bugs, find them but go
+over them with the person who asked and propose fixes, and write tests as necessary to verify bugs.
+
+- Don't fix anything until they say which ones to fix.
+- Write those tests in a copy of the project, so this one isn't changed.
+- For each bug, say what happens, when, and how you'd fix it. Say which ones a test showed and which are only from reading
+  the code.
 
 ## Needs a plan and permission first
 
