@@ -785,6 +785,11 @@ fn a_new_connection_starts_with_no_antenna_states() {
 impl Bench {
     /// A reconnector for reader 1 in `readers`.
     fn reconnector(&self, readers: &Arc<Mutex<Vec<super::super::Reader>>>) -> crate::reader::reconnector::Reconnector {
+        self.reconnector_at(readers, 1)
+    }
+
+    /// The same, already on its `count`th attempt.
+    fn reconnector_at(&self, readers: &Arc<Mutex<Vec<super::super::Reader>>>, count: i32) -> crate::reader::reconnector::Reconnector {
         use crate::remote::uploader::{Uploader, Status, info::UploadInfo};
         let uploader = Arc::new(Uploader::new(
             Arc::new(Mutex::new(true)),
@@ -803,7 +808,7 @@ impl Bench {
             self.saver.clone(),
             self.sound.clone(),
             1,
-            1,
+            count,
             self.notifier.clone(),
             uploader,
         )
@@ -848,6 +853,21 @@ fn the_reconnector_leaves_a_stopped_reader_stopped() {
     let r = &readers.lock().unwrap()[0];
     assert_eq!(*r.status.lock().unwrap(), ReaderStatus::Disconnected, "no connection was started");
     assert!(r.stop_requested());
+}
+
+#[test]
+fn the_reconnector_slows_down_instead_of_giving_up() {
+    // Before, a reader that was off for longer than 30 attempts stayed disconnected.
+    use crate::reader::reconnector::{RECONNECT_ATTEMPTS, WAITING_PERIOD_SECONDS, LONG_WAITING_PERIOD_SECONDS};
+    let bench = Bench::new("./test_zebra_reconnect_slow.sqlite");
+    let readers = Arc::new(Mutex::new(vec![bench.reader()]));
+    assert_eq!(bench.reconnector_at(&readers, RECONNECT_ATTEMPTS).wait(), Duration::from_secs(WAITING_PERIOD_SECONDS));
+    let rec = bench.reconnector_at(&readers, RECONNECT_ATTEMPTS + 1);
+    assert_eq!(rec.wait(), Duration::from_secs(LONG_WAITING_PERIOD_SECONDS));
+    // It's still waiting to try again; the thread ends with the tests.
+    let running = thread::spawn(move || rec.run());
+    thread::sleep(Duration::from_millis(1500));
+    assert!(!running.is_finished(), "it gave up");
 }
 
 #[test]

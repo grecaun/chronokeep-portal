@@ -12,7 +12,8 @@ desktop, its own web page, or an optional screen and buttons on the portal itsel
 * Portal talks to Zebra readers over LLRP (port `5084` by default). Readers are saved in the
   database; those marked to auto connect are connected a minute after portal starts, and
   portal reconnects if a connection drops, if the reader stops reading on its own, or if what
-  it sends can't be read. It gives up after 30 attempts in a row.
+  it sends can't be read. It tries every second at first, then every 30 seconds after 30
+  attempts in a row, until the reader is reading again or someone stops it.
 * Portal waits for the reader to accept the connection before setting it up. If another
   program already has the reader, the log says so.
 * Reads the reader held while portal was disconnected keep the time the reader saw them,

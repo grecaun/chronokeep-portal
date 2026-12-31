@@ -22,10 +22,11 @@ use crate::{control::{self, socket::{self, MAX_CONNECTED}, sound::SoundNotifier}
 
 use super::ReaderStatus;
 
-// Total potential time before reconnect attempts are stopped
-// is WAITING_PERIOD_SECONDS * RECONNECT_ATTEMPTS
+/// The pause between the first RECONNECT_ATTEMPTS attempts.
 pub const WAITING_PERIOD_SECONDS: u64 = 1;
 pub const RECONNECT_ATTEMPTS: i32 = 30;
+/// The pause between attempts after that, for a reader that's off or unplugged for a while.
+pub const LONG_WAITING_PERIOD_SECONDS: u64 = 30;
 /// How long a connection attempt has to get the reader reading.
 pub const CONNECT_WAIT_SECONDS: u64 = 15;
 
@@ -92,8 +93,17 @@ impl Reconnector {
         self.count > 1
     }
 
-    /// Tries to connect to the reader again, up to RECONNECT_ATTEMPTS times, until
-    /// it's reading. The readers list is locked only while connecting, never while
+    /// How long to wait before the next attempt.
+    pub(crate) fn wait(&self) -> Duration {
+        Duration::from_secs(if self.count > RECONNECT_ATTEMPTS {
+            LONG_WAITING_PERIOD_SECONDS
+        } else {
+            WAITING_PERIOD_SECONDS
+        })
+    }
+
+    /// Tries to connect to the reader again until it's reading, or it's stopped, removed or
+    /// started by someone else. The readers list is locked only while connecting, never while
     /// waiting, so everything else that uses it keeps working.
     pub fn run(mut self) {
         // Carrying on from an attempt that connected but then failed. Before, only an attempt
@@ -101,13 +111,9 @@ impl Reconnector {
         // but refused (one still holding the old connection, say) used up every attempt in
         // a few seconds and was given up on.
         if self.count > 1 {
-            thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
+            thread::sleep(self.wait());
         }
         loop {
-            if self.count > RECONNECT_ATTEMPTS {
-                println!("Giving up reconnecting to reader after {RECONNECT_ATTEMPTS} attempts.");
-                return;
-            }
             println!("Attempting to reconnect to reader. Attempt {0}.", self.count);
             match self.attempt() {
                 Attempt::Reading => {
@@ -121,8 +127,8 @@ impl Reconnector {
                 },
                 Attempt::HandedOff => return,
                 Attempt::Failed => {
-                    thread::sleep(Duration::from_secs(WAITING_PERIOD_SECONDS));
-                    self.count += 1;
+                    self.count = self.count.saturating_add(1);
+                    thread::sleep(self.wait());
                 },
             }
         }
@@ -160,7 +166,7 @@ impl Reconnector {
                 self.read_saver.clone(),
                 self.sound.clone(),
                 self.id,
-                self.count + 1,
+                self.count.saturating_add(1),
                 self.notifier.clone(),
                 self.uploader.clone(),
             );
