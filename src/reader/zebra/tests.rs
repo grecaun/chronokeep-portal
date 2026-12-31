@@ -871,6 +871,30 @@ fn the_reconnector_slows_down_instead_of_giving_up() {
 }
 
 #[test]
+fn a_long_wait_ends_when_the_reader_is_stopped_or_removed() {
+    // Before, portal shutting down had to wait for it, up to 15 seconds.
+    use crate::reader::reconnector::RECONNECT_ATTEMPTS;
+    let bench = Bench::new("./test_zebra_reconnect_wait.sqlite");
+    for remove in [false, true] {
+        let readers = Arc::new(Mutex::new(vec![bench.reader()]));
+        let rec = bench.reconnector_at(&readers, RECONNECT_ATTEMPTS + 1);
+        let running = thread::spawn(move || rec.run());
+        thread::sleep(Duration::from_millis(200));
+        assert!(!running.is_finished(), "it's waiting");
+        if remove {
+            readers.lock().unwrap().clear();
+        } else {
+            readers.lock().unwrap()[0].disconnect().unwrap();
+        }
+        let begin = Instant::now();
+        while !running.is_finished() {
+            assert!(begin.elapsed() < Duration::from_secs(5), "it kept waiting");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
 fn the_reconnector_reconnects_a_reader_that_dropped() {
     // The same, but the connection was lost rather than stopped: it does reconnect.
     let bench = Bench::new("./test_zebra_reconnect_dropped.sqlite");

@@ -102,6 +102,26 @@ impl Reconnector {
         })
     }
 
+    /// Waits before the next attempt. A long wait ends early once there's nothing to reconnect, so it
+    /// doesn't hold up portal shutting down.
+    fn pause(&self) {
+        let until = Instant::now() + self.wait();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.wanted() {
+                return;
+            }
+            thread::sleep(left.min(Duration::from_secs(WAITING_PERIOD_SECONDS)));
+        }
+    }
+
+    /// If the reader is still there and hasn't been stopped or started by someone else.
+    fn wanted(&self) -> bool {
+        let Ok(readers) = self.readers.lock() else { return false };
+        readers.iter().find(|x| x.id() == self.id)
+            .is_some_and(|x| !x.stop_requested() && !started_elsewhere(x, self.own_status.as_ref()))
+    }
+
     /// Tries to connect to the reader again until it's reading, or it's stopped, removed or
     /// started by someone else. The readers list is locked only while connecting, never while
     /// waiting, so everything else that uses it keeps working.
@@ -111,7 +131,7 @@ impl Reconnector {
         // but refused (one still holding the old connection, say) used up every attempt in
         // a few seconds and was given up on.
         if self.count > 1 {
-            thread::sleep(self.wait());
+            self.pause();
         }
         loop {
             println!("Attempting to reconnect to reader. Attempt {0}.", self.count);
@@ -128,7 +148,7 @@ impl Reconnector {
                 Attempt::HandedOff => return,
                 Attempt::Failed => {
                     self.count = self.count.saturating_add(1);
-                    thread::sleep(self.wait());
+                    self.pause();
                 },
             }
         }
