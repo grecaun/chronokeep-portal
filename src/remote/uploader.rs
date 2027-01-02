@@ -321,8 +321,8 @@ impl Uploader {
                 if !keep_going() {
                     break;
                 }
-                // Each API gets the reads it hasn't been sent yet, so one turned on
-                // later (or that was down) catches up on everything it missed.
+                // Each API gets the reads saved while uploading to it was on that it hasn't
+                // been sent yet, so one that was down catches up on everything it missed.
                 let key = cursor_key(api);
                 let cursor = cursors.get(&key).copied().unwrap_or(0);
                 let mut to_upload: Vec<read::Read> = Vec::new();

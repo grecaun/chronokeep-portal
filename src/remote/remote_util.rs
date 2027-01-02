@@ -227,8 +227,8 @@ pub fn upload_all_reads(
     (out.uploaded, out.errors)
 }
 
-/// Uploads every saved read to each enabled Chronokeep Remote API (the screen's
-/// Manual Upload). The database is locked only to load the reads and to record
+/// Uploads every read saved while uploading was on to each enabled Chronokeep Remote API
+/// (the screen's Manual Upload). The database is locked only to load the reads and to record
 /// which were uploaded, never during the upload, and no other lock is needed, so
 /// readers and everything else keep running while it uploads. Returns the number
 /// of failed upload requests. Stops when `keep_going` says to, as when portal is stopping:
@@ -239,7 +239,7 @@ pub fn upload_saved_reads(
     sqlite: &Arc<Mutex<sqlite::SQLite>>,
     keep_going: &dyn Fn() -> bool,
 ) -> usize {
-    let (apis, reads) = {
+    let uploads = {
         let Ok(sq) = sqlite.lock() else { return 0 };
         let apis: Vec<api::Api> = match sq.get_apis() {
             Ok(apis) => apis.into_iter().filter(|a| {
@@ -253,24 +253,28 @@ pub fn upload_saved_reads(
         if apis.is_empty() {
             return 0;
         }
-        match sq.get_all_reads() {
-            Ok(reads) => (apis, reads),
-            Err(e) => {
-                println!("Error geting reads to upload. {e}");
-                return 0;
+        let mut uploads: Vec<(api::Api, Vec<read::Read>)> = Vec::new();
+        for api in apis {
+            match sq.get_reads_while_uploading(api.id()) {
+                Ok(reads) => uploads.push((api, reads)),
+                Err(e) => {
+                    println!("Error geting reads to upload. {e}");
+                    return 0;
+                }
             }
         }
+        uploads
     };
-    if reads.is_empty() {
-        return 0;
-    }
     let mut errors = 0;
-    for api in &apis {
+    for (api, reads) in &uploads {
         if !keep_going() {
             break;
         }
+        if reads.is_empty() {
+            continue;
+        }
         println!("Uploading {} reads to {} at {}", reads.len(), api.nickname(), api.uri());
-        let outcome = upload_reads_to(http_client, api, &reads, &|| keep_going() && still_wanted(sqlite, api));
+        let outcome = upload_reads_to(http_client, api, reads, &|| keep_going() && still_wanted(sqlite, api));
         println!("Uploaded {} reads to {} at {}. Error count: {}", outcome.uploaded.len(), api.nickname(), api.uri(), outcome.errors);
         errors += outcome.errors;
         record_uploaded(sqlite, api, &outcome.uploaded);

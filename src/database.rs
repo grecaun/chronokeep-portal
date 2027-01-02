@@ -76,7 +76,8 @@ pub trait Database {
     fn reset_reads_upload(&mut self) -> Result<usize, DBError>;
     fn get_not_uploaded_reads(&self) -> Result<Vec<read::Read>, DBError>;
     fn update_reads_status(&mut self, reads: &Vec<read::Read>) -> Result<usize, DBError>;
-    /// Up to `limit` reads, oldest first, not yet sent to the API with id `api_id`.
+    /// Up to `limit` reads, oldest first, not yet sent to the API with id `api_id`. Only
+    /// ones saved while uploading to it was on.
     fn get_reads_not_uploaded_to(&self, api_id: i64, limit: usize) -> Result<Vec<read::Read>, DBError>;
     /// Like get_reads_not_uploaded_to, but only reads with an id after `after_id`.
     fn get_reads_not_uploaded_to_after(&self, api_id: i64, after_id: i64, limit: usize) -> Result<Vec<read::Read>, DBError>;

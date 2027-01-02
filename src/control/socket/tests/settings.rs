@@ -15,6 +15,7 @@ fn a_shorter_upload_interval_is_used_straight_away() {
     let input = "{\"command\":\"settings_set\",\"settings\":[{\"name\":\"SETTING_UPLOAD_INTERVAL\",\"value\":\"1\"}]}\n";
     super::serve_with(path, true, Arc::new(Mutex::new(Vec::new())), input, |control, sqlite, uploader| {
         control.lock().unwrap().upload_interval = 600;
+        crate::database::sqlite::tests::set_auto_upload(&mut sqlite.lock().unwrap(), true);
         sqlite.lock().unwrap().save_api(&api::Api::new(0, String::from("Test"), String::from(api::API_TYPE_CHRONOKEEP_REMOTE_SELF),
             String::from("key"), url, true, false, String::new())).unwrap();
         let running = uploader.clone();

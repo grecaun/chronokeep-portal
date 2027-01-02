@@ -441,8 +441,8 @@
 <dialog id="upload-dialog">
   <form method="dialog" id="upload-form">
     <h3>Upload reads</h3>
-    <p class="hint">Sends reads to every enabled remote API, including ones already uploaded.</p>
-    <label class="check"><input type="radio" name="mode" value="all" checked> Every read stored on the portal</label>
+    <p class="hint">Sends reads to every enabled remote API, including ones already uploaded. Only choosing two times sends reads from while uploading was off.</p>
+    <label class="check"><input type="radio" name="mode" value="all" checked> Every read from while uploading was on</label>
     <label class="check"><input type="radio" name="mode" value="range"> Reads between two times</label>
     <div class="row stack" id="upload-range">
       <label>From<input name="from" type="datetime-local" step="1"></label>
@@ -731,7 +731,7 @@ function renderReads() {
       el("td", { class: "num meta" }, rd ? stamp(rd) : "—"),
       r.uploaded
         ? el("td", { class: "up-done", title: "Uploaded" }, "✓")
-        : el("td", { class: "up-wait", title: state.apis.length ? "Not uploaded yet" : "No remote API saved" }, "Pending"),
+        : el("td", { class: "up-wait", title: state.apis.length ? "Not uploaded. Reads from while uploading was off only upload when you choose their times." : "No remote API saved" }, "No"),
       el("td", { class: "fill" }));
   }));
   if (rows.length === 0) body.append(el("tr", {}, el("td", { colspan: 8, class: "meta" }, "No reads yet.")));
@@ -961,7 +961,7 @@ $("upload-dialog").addEventListener("close", async () => {
   const reply = await send(cmd);
   $("upload-now").disabled = false;
   if (reply && reply.command === "success") {
-    toast(reply.count ? `Uploaded ${reply.count} read(s)` : "No stored reads match");
+    toast(reply.count ? `Uploaded ${reply.count} read(s)` : "No reads to upload");
     loadReads();
   }
 });

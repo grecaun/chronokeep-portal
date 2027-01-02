@@ -204,7 +204,7 @@ fn remote(id: i64, name: &str, url: &str, enabled: bool) -> api::Api {
 
 /// An uploader whose database `setup` fills in.
 fn uploader_with(path: &str, setup: impl FnOnce(&mut sqlite::SQLite)) -> (Arc<Uploader>, Arc<Mutex<sqlite::SQLite>>) {
-    let mut sq = crate::database::sqlite::tests::setup_tests(path);
+    let mut sq = crate::database::sqlite::tests::setup_uploading(path);
     setup(&mut sq);
     let control = Arc::new(Mutex::new(Control::new(&mut sq).unwrap()));
     let sqlite = Arc::new(Mutex::new(sq));
@@ -235,7 +235,7 @@ fn total(batches: &Arc<Mutex<Vec<usize>>>) -> usize {
 }
 
 #[test]
-fn an_api_turned_on_later_gets_every_read() {
+fn an_api_turned_on_later_gets_reads_from_then_on() {
     let path = "./test_uploader_backfill.sqlite";
     let (url_a, batches_a) = fake_remote(Mode::Ok);
     let (url_b, batches_b) = fake_remote(Mode::Ok);
@@ -253,10 +253,12 @@ fn an_api_turned_on_later_gets_every_read() {
     assert!(sqlite.lock().unwrap().get_all_reads().unwrap().iter().all(|r| r.uploaded() == read::READ_UPLOADED_TRUE));
 
     sqlite.lock().unwrap().save_api(&remote(b, "b", &url_b, true)).unwrap();
+    sqlite.lock().unwrap().save_reads(&test_reads(160)).unwrap();
     up.wake();
+    wait_until_sent(&sqlite, a);
     wait_until_sent(&sqlite, b);
-    assert_eq!(total(&batches_b), 150, "b caught up on everything");
-    assert_eq!(total(&batches_a), 150, "a wasn't sent anything twice");
+    assert_eq!(total(&batches_b), 10, "b gets what's read once it's on");
+    assert_eq!(total(&batches_a), 160, "a wasn't sent anything twice");
 
     up.stop();
     run.recv_timeout(Duration::from_secs(10)).expect("stopped");

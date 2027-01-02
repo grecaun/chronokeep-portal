@@ -34,6 +34,7 @@ pub fn setup_tests(path: &str) -> SQLite {
         "DROP TABLE IF EXISTS readers;",
         "DROP TABLE IF EXISTS chip_reads;",
         "DROP TABLE IF EXISTS read_uploads;",
+        "DROP TABLE IF EXISTS upload_periods;",
         "DROP TABLE IF EXISTS settings;",
     ];
     for table in drop_tables {
@@ -53,6 +54,17 @@ pub fn setup_tests(path: &str) -> SQLite {
         }
     };
     output
+}
+
+/// Like setup_tests, with auto upload turned on.
+pub fn setup_uploading(path: &str) -> SQLite {
+    let mut output = setup_tests(path);
+    set_auto_upload(&mut output, true);
+    output
+}
+
+pub fn set_auto_upload(sq: &mut SQLite, on: bool) {
+    sq.set_setting(&setting::Setting::new(String::from(crate::control::SETTING_AUTO_REMOTE), on.to_string())).unwrap();
 }
 
 fn finalize_tests(path: &str) {

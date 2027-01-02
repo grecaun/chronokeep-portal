@@ -39,8 +39,11 @@ one) using an API key.
 * **Auto upload** (off by default) uploads every **upload interval** (seconds, default `5`), or
   as soon as 25 new reads are waiting, whichever comes first. Reads go up in batches of 100 to
   every Remote API that's turned on. Portal records which API confirmed each read, so an API
-  that's turned on later, or was unreachable for a while, is sent every read it missed. A read
-  shows as uploaded once every Remote API that's turned on has it.
+  that was unreachable for a while is sent every read it missed. A read shows as uploaded once
+  every Remote API that's turned on, and was when it was read, has it.
+* Portal records when uploading to each API is turned on and off, and auto upload only sends
+  reads saved while both auto upload and the API were on. It stays on through a restart or power
+  loss. Reads from before portal kept track of this don't upload by themselves.
 * When an API can't be reached, times out, or has a server error, portal stops sending to it
   until the next upload, and an API that's down never holds up the others. When an API turns
   a batch down, portal sends that batch again one read at a time and moves on past any read
@@ -48,9 +51,11 @@ one) using an API key.
 * Reads only come from readers; portal doesn't take reads entered by hand (a `reads_add`
   command gets an unknown command error). Reads entered by hand on older versions keep
   whether they were a chip or bib number, so they still upload as what they were.
-* A **manual upload** sends every read, or only a time range or a single reader, whether or
-  not it was uploaded before.
-* Changing an API's URI or key counts as a new server, so it's sent every read again.
+* A **manual upload** for a time range sends every read from then, even from while uploading was
+  off. Without a time range it only sends the reads auto upload would. Either can be for a single
+  reader, and reads are sent whether or not they were uploaded before.
+* Changing an API's URI or key counts as a new server, so reads from while uploading was on are
+  sent again.
 
 ### Heartbeats
 For each Remote API that is turned on and has heartbeat turned on, portal sends a heartbeat as soon as it starts

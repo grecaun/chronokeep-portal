@@ -677,17 +677,19 @@ pub(crate) fn apply_saved_reader(u_readers: &mut Vec<reader::Reader>, mut saved:
     }
 }
 
-/// Reads to send for a manual upload: those with a read time (Unix seconds)
-/// between `start` and `end` inclusive, either of which may be left open, and
-/// from `reader_name` only (ignoring case) if one is given.
+/// Reads to send to the API with id `api_id` for a manual upload: those with a read time
+/// (Unix seconds) between `start` and `end` inclusive, either of which may be left open.
+/// Without either, it's those saved while uploading to it was on, the same as auto upload.
+/// Only ones from `reader_name` (ignoring case) if one is given.
 pub(crate) fn reads_for_manual_upload(
     sq: &sqlite::SQLite,
+    api_id: i64,
     start: Option<i64>,
     end: Option<i64>,
     reader_name: Option<&str>,
 ) -> Result<Vec<read::Read>, crate::database::DBError> {
     let mut reads = match (start, end) {
-        (None, None) => sq.get_all_reads()?,
+        (None, None) => sq.get_reads_while_uploading(api_id)?,
         (start, end) => sq.get_reads(start.unwrap_or(i64::MIN), end.unwrap_or(i64::MAX))?,
     };
     if let Some(name) = reader_name.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1595,8 +1597,7 @@ fn handle_stream(
                     }
                 },
                 requests::Request::ApiRemoteManualUpload { start_seconds, end_seconds, reader_name } => {
-                    let mut to_upload: Vec<read::Read> = Vec::new();
-                    let mut upload_apis: Vec<api::Api> = Vec::new();
+                    let mut upload_apis: Vec<(api::Api, Vec<read::Read>)> = Vec::new();
                     if let Ok(sq) = sqlite.lock() {
                         match sq.get_apis() {
                             Ok(apis) => {
@@ -1604,22 +1605,23 @@ fn handle_stream(
                                 for api in apis {
                                     if api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE || api.kind() == api::API_TYPE_CHRONOKEEP_REMOTE_SELF {
                                         found = true;
-                                        upload_apis.push(api.clone());
+                                        upload_apis.push((api, Vec::new()));
                                     }
                                 }
                                 if found == false {
                                     no_error = write_error(&client, errors::Errors::NoRemoteApi);
                                 } else {
-                                    match reads_for_manual_upload(&sq, start_seconds, end_seconds, reader_name.as_deref()) {
-                                        Ok(mut reads) => {
-                                            to_upload.append(&mut reads);
-                                        },
-                                        Err(e) => {
-                                            println!("Error geting reads to upload. {e}");
-                                            no_error = write_error(&client, errors::Errors::DatabaseError { message: format!("error getting reads to upload: {e}") });
-                                            upload_apis.clear();
+                                    for ix in 0..upload_apis.len() {
+                                        match reads_for_manual_upload(&sq, upload_apis[ix].0.id(), start_seconds, end_seconds, reader_name.as_deref()) {
+                                            Ok(reads) => upload_apis[ix].1 = reads,
+                                            Err(e) => {
+                                                println!("Error geting reads to upload. {e}");
+                                                no_error = write_error(&client, errors::Errors::DatabaseError { message: format!("error getting reads to upload: {e}") });
+                                                upload_apis.clear();
+                                                break;
+                                            }
                                         }
-                                    };
+                                    }
                                 }
                             },
                             Err(e) => {
@@ -1640,7 +1642,7 @@ fn handle_stream(
                             None
                         }
                     };
-                    for api in &upload_apis {
+                    for (api, to_upload) in &upload_apis {
                         if to_upload.len() > 0 && api.enabled() {
                             let Some(http_client) = &http_client else {
                                 failures.push(format!("{} (unable to create http client)", api.nickname()));
@@ -1651,7 +1653,7 @@ fn handle_stream(
                             let keep_going = || {
                                 keepalive.lock().map(|ka| *ka).unwrap_or(false) && remote_util::still_wanted(&sqlite, api)
                             };
-                            let outcome = remote_util::upload_reads_to(http_client, &api, &to_upload, &keep_going);
+                            let outcome = remote_util::upload_reads_to(http_client, api, to_upload, &keep_going);
                             let modified_reads = outcome.uploaded;
                             println!("Uploaded {} reads to {} at {}. Error count: {}", modified_reads.len(), api.nickname(), api.uri(), outcome.errors);
                             uploaded = uploaded.max(modified_reads.len());
@@ -1667,7 +1669,7 @@ fn handle_stream(
                     }
                     // Tell the requester how it went (an error was already sent if there was no API).
                     if !upload_apis.is_empty() {
-                        if !upload_apis.iter().any(|a| a.enabled()) {
+                        if !upload_apis.iter().any(|(a, _)| a.enabled()) {
                             no_error = write_error(&client, errors::Errors::NotAllowed {
                                 message: String::from("every remote API is turned off")
                             });

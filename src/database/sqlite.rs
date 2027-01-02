@@ -16,6 +16,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use crate::control::SETTING_AUTO_REMOTE;
 use crate::objects::{setting, read};
 use crate::network::api::{self, API_TYPE_CHRONOKEEP_REMOTE, API_TYPE_CHRONOKEEP_REMOTE_SELF};
 use crate::database::DBError;
@@ -31,7 +32,7 @@ pub(crate) mod tests;
 const DATABASE_URI: &str = "./chronokeep-portal.sqlite";
 
 const DATABASE_VERSION_SETTING: &str = "PORTAL_DATABASE_VERSION";
-const DATABASE_VERSION: u16 = 8;
+const DATABASE_VERSION: u16 = 9;
 
 /// The chip_reads columns read_from_row expects, in order.
 const READ_COLUMNS: &str = "chip_id, chip, seconds, milliseconds, reader_seconds, reader_milliseconds, antenna, reader, rssi, uploaded, ident_type, kind";
@@ -61,13 +62,37 @@ const READ_UPLOADS_TABLE: &str = "CREATE TABLE IF NOT EXISTS read_uploads (
     ) WITHOUT ROWID;";
 const READ_UPLOADS_INDEX: &str = "CREATE INDEX IF NOT EXISTS read_uploads_api ON read_uploads (api_id);";
 
+/// When uploading to each Remote API was on, which is while auto upload and the API
+/// were both turned on. A period has the reads saved after `after_chip_id`, up to and
+/// including `through_chip_id`, or every later one while it's still NULL. It goes by ids since
+/// portal's clock can be wrong, or be set during a race. The times are only for people.
+const UPLOAD_PERIODS_TABLE: &str = "CREATE TABLE IF NOT EXISTS upload_periods (
+        period_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        api_id INTEGER NOT NULL,
+        after_chip_id INTEGER NOT NULL,
+        through_chip_id INTEGER,
+        started_at BIGINT NOT NULL,
+        ended_at BIGINT
+    );";
+const UPLOAD_PERIODS_INDEX: &str = "CREATE INDEX IF NOT EXISTS upload_periods_api ON upload_periods (api_id);";
+
+/// True for a read in `c` that was saved while uploading to the API in ?1 was on.
+const IN_UPLOAD_PERIOD: &str = "EXISTS (SELECT 1 FROM upload_periods p WHERE p.api_id = ?1
+        AND c.chip_id > p.after_chip_id AND (p.through_chip_id IS NULL OR c.chip_id <= p.through_chip_id))";
+
+/// The id of the newest read there's been, even if it was deleted.
+const NEWEST_READ: &str = "COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'chip_reads'), 0)";
+
 /// Sets chip_reads.uploaded to 1 for reads sent to at least one Remote API and to
-/// every Remote API that is turned on, and to 0 for the rest. Has no WHERE, so one
-/// can be added.
+/// every Remote API that is turned on and was being uploaded to when they were saved, and
+/// to 0 for the rest. Has no WHERE, so one can be added.
 const REFRESH_UPLOADED: &str = "UPDATE chip_reads SET uploaded = CASE
         WHEN EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = chip_reads.chip_id)
             AND NOT EXISTS (
-                SELECT 1 FROM results_api a WHERE a.enabled = 1 AND NOT EXISTS (
+                SELECT 1 FROM results_api a WHERE a.enabled = 1 AND EXISTS (
+                    SELECT 1 FROM upload_periods p WHERE p.api_id = a.api_id AND chip_reads.chip_id > p.after_chip_id
+                    AND (p.through_chip_id IS NULL OR chip_reads.chip_id <= p.through_chip_id)
+                ) AND NOT EXISTS (
                     SELECT 1 FROM read_uploads u WHERE u.chip_id = chip_reads.chip_id AND u.api_id = a.api_id
                 )
             )
@@ -228,10 +253,59 @@ impl SQLite {
             if old_version < 8 && new_version >= 8 {
                 self.update_to_v8()?;
             }
+            if old_version < 9 && new_version >= 9 {
+                self.update_to_v9()?;
+            }
         } else if new_version < old_version {
             return Err(DBError::DatabaseTooNew(String::from("database version is newer than our known version")))
         }
         return Ok(())
+    }
+
+    /// Adds upload_periods. Reads from before this aren't in one, so they're only
+    /// uploaded when someone asks for a time range. If uploading is on, a period starts now.
+    fn update_to_v9(&mut self) -> Result<(), DBError> {
+        let tx = self.conn.transaction().map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        for update in [UPLOAD_PERIODS_TABLE, UPLOAD_PERIODS_INDEX] {
+            tx.execute(update, ()).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        }
+        SQLite::refresh_upload_periods(&tx)?;
+        tx.execute(
+            "INSERT INTO settings (setting, value) VALUES (?1, ?2);",
+            (DATABASE_VERSION_SETTING, "9")
+        ).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        tx.commit().map_err(|e| DBError::DataInsertionError(e.to_string()))
+    }
+
+    /// For when auto upload or a Remote API changes: starts a period for each API that
+    /// uploading just turned on for, and ends the ones of those it turned off for.
+    fn refresh_upload_periods(conn: &rusqlite::Connection) -> Result<(), DBError> {
+        let now = chrono::Utc::now().timestamp();
+        let on = "SELECT api_id FROM results_api WHERE enabled = 1
+            AND EXISTS (SELECT 1 FROM settings WHERE setting = ?2 AND lower(value) = 'true')";
+        conn.execute(
+            &format!("UPDATE upload_periods SET through_chip_id = {NEWEST_READ}, ended_at = ?1
+                WHERE through_chip_id IS NULL AND api_id NOT IN ({on});"),
+            (now, SETTING_AUTO_REMOTE)
+        ).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        conn.execute(
+            &format!("INSERT INTO upload_periods (api_id, after_chip_id, started_at)
+                SELECT api_id, {NEWEST_READ}, ?1 FROM ({on})
+                WHERE api_id NOT IN (SELECT api_id FROM upload_periods WHERE through_chip_id IS NULL);"),
+            (now, SETTING_AUTO_REMOTE)
+        ).map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The reads saved while uploading to the API was on, oldest first, whether or not
+    /// it has them.
+    pub fn get_reads_while_uploading(&self, api_id: i64) -> Result<Vec<read::Read>, DBError> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {READ_COLUMNS} FROM chip_reads c WHERE {IN_UPLOAD_PERIOD} ORDER BY chip_id;"))
+            .map_err(|e| DBError::ConnectionError(e.to_string()))?;
+        let rows = stmt.query_map([api_id], read_from_row)
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<read::Read>>>()
+            .map_err(|e| DBError::DataRetrievalError(e.to_string()))
     }
 
     /// Stores each read's identifier type (chip or bib) and kind (reader or
@@ -285,11 +359,23 @@ impl SQLite {
     }
 
     /// For when the Remote APIs change: forgets what was sent to APIs that no longer
-    /// exist, then recomputes every read's uploaded flag.
+    /// exist and when uploading to them was on, then recomputes every read's uploaded flag.
     fn forget_removed_apis(&mut self) -> Result<(), DBError> {
         self.conn.execute("DELETE FROM read_uploads WHERE api_id NOT IN (SELECT api_id FROM results_api);", [])
             .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
+        self.conn.execute("DELETE FROM upload_periods WHERE api_id NOT IN (SELECT api_id FROM results_api);", [])
+            .map_err(|e| DBError::DataDeletionError(e.to_string()))?;
         self.conn.execute(&format!("{REFRESH_UPLOADED};"), [])
+            .map_err(|e| DBError::DataInsertionError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Saving an API as new replaces one with the same address and key, so the new one
+    /// keeps when uploading to it was on. Otherwise reads still waiting for it would
+    /// never be sent.
+    fn keep_upload_periods(&self, replaced: Option<i64>, id: i64) -> Result<(), DBError> {
+        let Some(replaced) = replaced else { return Ok(()) };
+        self.conn.execute("UPDATE upload_periods SET api_id=?1 WHERE api_id=?2;", [id, replaced])
             .map_err(|e| DBError::DataInsertionError(e.to_string()))?;
         Ok(())
     }
@@ -488,6 +574,8 @@ impl SQLite {
                 );",
                 READ_UPLOADS_TABLE,
                 READ_UPLOADS_INDEX,
+                UPLOAD_PERIODS_TABLE,
+                UPLOAD_PERIODS_INDEX,
             ];
             for table in database_tables {
                 if let Err(e) = tx.execute(table, ()) {
@@ -559,9 +647,14 @@ impl super::Database for SQLite {
             (setting.name(), setting.value()),
         );
         match res {
-            Ok(_) => return Ok(setting::Setting::new(
-                String::from(setting.name()),
-                String::from(setting.value()))),
+            Ok(_) => {
+                if setting.name() == SETTING_AUTO_REMOTE {
+                    SQLite::refresh_upload_periods(&self.conn)?;
+                }
+                return Ok(setting::Setting::new(
+                    String::from(setting.name()),
+                    String::from(setting.value())))
+            },
             Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
         }
     }
@@ -731,11 +824,17 @@ impl super::Database for SQLite {
                     // URI and token, and turning one on or off changes which reads
                     // count as uploaded.
                     self.forget_removed_apis()?;
+                    SQLite::refresh_upload_periods(&self.conn)?;
                     return Ok(api.id())
                 },
                 Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
             }
         }
+        let replaced: Option<i64> = self.conn.query_row(
+            "SELECT api_id FROM results_api WHERE uri=?1 AND token=?2",
+            [api.uri(), api.token()],
+            |row| row.get(0)
+        ).ok();
         match self.conn.execute(
             "INSERT INTO results_api (
                     nickname,
@@ -750,7 +849,9 @@ impl super::Database for SQLite {
         ) {
             Ok(_) => {
                 let id = self.conn.last_insert_rowid();
+                self.keep_upload_periods(replaced, id)?;
                 self.forget_removed_apis()?;
+                SQLite::refresh_upload_periods(&self.conn)?;
                 return Ok(id)
             },
             Err(e) => return Err(DBError::DataInsertionError(e.to_string()))
@@ -979,6 +1080,7 @@ impl super::Database for SQLite {
         let mut stmt = match self.conn.prepare(&format!("SELECT {READ_COLUMNS}
                 FROM chip_reads c
                 WHERE c.chip_id > ?2
+                AND {IN_UPLOAD_PERIOD}
                 AND NOT EXISTS (SELECT 1 FROM read_uploads u WHERE u.chip_id = c.chip_id AND u.api_id = ?1)
                 ORDER BY chip_id LIMIT ?3;")) {
             Ok(stmt) => stmt,

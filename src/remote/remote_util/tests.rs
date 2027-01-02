@@ -25,7 +25,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{post_reads, upload_all_reads, upload_reads_to, upload_saved_reads, UploadFailure, NUMBER_READS_PER_UPLOAD};
-use crate::database::{sqlite::tests::setup_tests, Database};
+use crate::database::{sqlite::tests::setup_uploading, Database};
 use crate::network::api::{self, Api};
 use crate::objects::read::{self, Read as ChipRead};
 
@@ -213,7 +213,7 @@ fn unreachable_server() {
 #[test]
 fn saved_reads_upload_without_holding_the_database() {
     let path = "./test_upload_saved_reads.sqlite";
-    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let sqlite = Arc::new(Mutex::new(setup_uploading(path)));
     // While each upload request is being handled, check whether the database is locked.
     let locked = Arc::new(Mutex::new(Vec::new()));
     // Weak, so the fake server doesn't keep the database open after the test.
@@ -248,7 +248,7 @@ fn saved_reads_upload_without_holding_the_database() {
 fn saved_reads_go_to_every_enabled_api() {
     // The screen's Manual Upload with more than one Remote API turned on.
     let path = "./test_upload_saved_reads_many.sqlite";
-    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let sqlite = Arc::new(Mutex::new(setup_uploading(path)));
     let (url_a, batches_a) = fake_remote(Mode::Ok);
     let (url_b, batches_b) = fake_remote(Mode::Ok);
     let (url_off, batches_off) = fake_remote(Mode::Ok);
@@ -277,7 +277,7 @@ fn saved_reads_go_to_every_enabled_api() {
 #[test]
 fn saved_reads_with_no_remote_api_sends_nothing() {
     let path = "./test_upload_saved_reads_none.sqlite";
-    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let sqlite = Arc::new(Mutex::new(setup_uploading(path)));
     sqlite.lock().unwrap().save_reads(&reads(5)).unwrap();
     assert_eq!(upload_saved_reads(&client(), &sqlite, &|| true), 0);
     drop(sqlite);
@@ -353,7 +353,7 @@ fn an_api_key_that_cannot_be_sent_is_an_error_not_a_panic() {
 /// Uploads every saved read while `change` is made to the API during the first request.
 /// Returns the size of each request, and how many reads are still to be sent to that API.
 fn upload_with_change(path: &str, change: fn(&Api) -> Api) -> (Vec<usize>, usize) {
-    let sqlite = Arc::new(Mutex::new(crate::database::sqlite::tests::setup_tests(path)));
+    let sqlite = Arc::new(Mutex::new(setup_uploading(path)));
     let (t_sqlite, changed) = (sqlite.clone(), Arc::new(Mutex::new(false)));
     let (url, batches) = fake_remote_with(Mode::Ok, Arc::new(move || {
         let mut changed = changed.lock().unwrap();
@@ -366,9 +366,10 @@ fn upload_with_change(path: &str, change: fn(&Api) -> Api) -> (Vec<usize>, usize
     }));
     let id = {
         let mut sq = sqlite.lock().unwrap();
-        sq.save_reads(&reads(3 * NUMBER_READS_PER_UPLOAD)).unwrap();
         let a = api_for(&url);
-        sq.save_api(&Api::new(0, String::from(a.nickname()), String::from(a.kind()), String::from(a.token()), url, true, false, String::new())).unwrap()
+        let id = sq.save_api(&Api::new(0, String::from(a.nickname()), String::from(a.kind()), String::from(a.token()), url, true, false, String::new())).unwrap();
+        sq.save_reads(&reads(3 * NUMBER_READS_PER_UPLOAD)).unwrap();
+        id
     };
     assert_eq!(upload_saved_reads(&client(), &sqlite, &|| true), 0);
     let left = sqlite.lock().unwrap().get_reads_not_uploaded_to(id, 10_000).unwrap().len();
@@ -405,7 +406,7 @@ fn an_upload_that_stops_says_why() {
 #[test]
 fn a_saved_reads_upload_stops_with_portal_and_records_what_was_sent() {
     let path = "./test_upload_saved_reads_stopping.sqlite";
-    let sqlite = Arc::new(Mutex::new(setup_tests(path)));
+    let sqlite = Arc::new(Mutex::new(setup_uploading(path)));
     let (url, batches) = fake_remote(Mode::Ok);
     {
         let mut sq = sqlite.lock().unwrap();
